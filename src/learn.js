@@ -27,6 +27,8 @@ const STATES = /\b(am|is|are|was|were|has|have|had|lives?|likes?|loves?|hates?|w
 // Never turned into a stored memory, however it is phrased.
 const DISTRESS = /\b(suicid\w*|kill(ing)? myself|end my life|want to die|hurt(ing)? myself|self.?harm\w*)\b/i;
 
+export const isDistress = (text) => DISTRESS.test(text);
+
 /** Picks the plain statements out of a message without the model, so they can be saved at once. */
 export function instantFacts(text) {
   if (DISTRESS.test(text) || /[{};]|=>|```/.test(text)) return [];

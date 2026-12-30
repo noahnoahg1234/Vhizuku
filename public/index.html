@@ -89,6 +89,7 @@
     <button class="main" id="new">New chat</button>
     <div class="nav"><button id="memory">Memory</button><button id="code">Code</button><button id="settings">Settings</button></div>
     <div class="nav"><button id="desktop">Desktop</button><button id="keys" hidden>API keys</button></div>
+    <div class="nav"><button id="mind">Mind</button><button id="browser">Browser</button></div>
     <input id="find" type="search" placeholder="Search chats" aria-label="Search chats">
     <div id="list"></div>
     <div id="mood"></div>
@@ -446,6 +447,79 @@ function openCode() {
   load();
 }
 
+// Starts a side page and returns its number, to compare with `view` after waiting.
+function sidePage() {
+  const mine = navigate();
+  current = null;
+  $('chat').hidden = true;
+  document.querySelector('.item.on')?.classList.remove('on');
+  return mine;
+}
+
+function openMind() {
+  const mine = sidePage();
+  const mood = el('p'), list = el('div'), note = el('div', { className: 'dim', role: 'status' });
+  const KINDS = { insight: 'Realized', link: 'Connected', question: 'Wants to ask' };
+  const show = ({ thoughts }) => {
+    list.replaceChildren(...thoughts.map((t) => el('div', { className: 'fact' },
+      el('span', {}, el('span', { className: 'dim', textContent: KINDS[t.kind] + ': ' }), t.text),
+      el('button', { textContent: 'Forget', onclick: async () => {
+        try { await api('mind/' + t.id, { method: 'DELETE' }); await load(); } catch (e) { note.textContent = e.message; }
+      } }))));
+    if (!thoughts.length) list.append(el('p', { className: 'dim', textContent: 'Nothing on its mind yet. Tell it a few things about you first.' }));
+  };
+  const load = async () => {
+    try {
+      const m = await get('mind');
+      if (mine !== view) return;
+      mood.textContent = m.mood.face + ' Feeling ' + m.mood.text;
+      show(m);
+    } catch (e) { note.textContent = e.message; }
+  };
+  const think = el('button', { className: 'main', textContent: 'Think now', onclick: async () => {
+    think.disabled = true;
+    note.textContent = 'Thinking...';
+    try {
+      const m = await (await api('mind', { method: 'POST' })).json();
+      note.textContent = m.added ? m.added + ' new' : 'No new thoughts. Teach it more first.';
+      if (mine === view) show(m);
+    } catch (e) { note.textContent = e.message; }
+    think.disabled = false;
+  } });
+  $('view').append(el('h1', { textContent: 'Mind' }), mood,
+    el('p', { className: 'dim', textContent: 'When nobody is talking, it thinks over what you told it. These are simulated guesses, and only you see them.' }),
+    el('div', { className: 'row' }, think), note, list);
+  load();
+}
+
+function openBrowser(start) {
+  const mine = sidePage();
+  const address = el('input', { placeholder: 'Web address', ariaLabel: 'Web address', value: start ?? '' });
+  const note = el('div', { className: 'dim', role: 'status', textContent: 'This is the browser the AI uses: just the text, no ads or scripts. It also works on many sites that refuse to load in the Desktop browser.' });
+  const page = el('div');
+  const visited = [];
+  const go = async (url, back = false) => {
+    if (!url.trim()) return;
+    note.textContent = 'Opening...';
+    try {
+      const p = await (await api('browse', { method: 'POST', body: { url } })).json();
+      if (mine !== view) return;
+      if (!back) visited.push(p.url);
+      address.value = p.url;
+      note.textContent = 'Read ' + p.text.length.toLocaleString() + ' characters in ' + Math.max(1, Math.round(p.ms)) + ' ms.';
+      page.replaceChildren(el('h2', { textContent: p.title }), el('p', { style: 'white-space: pre-wrap; overflow-wrap: anywhere', textContent: p.text }),
+        ...(p.links.length ? [el('h2', { textContent: 'Links' }), ...p.links.slice(0, 60).map((l) => el('div', {}, el('button', { textContent: l.text, title: l.url, style: 'text-align: left; margin-bottom: 4px', onclick: () => go(l.url) })))] : []));
+      $('scroll').scrollTop = 0;
+    } catch (e) { note.textContent = e.message; }
+  };
+  $('view').append(el('h1', { textContent: 'Browser' }),
+    el('form', { className: 'row', onsubmit: (e) => { e.preventDefault(); go(address.value); } },
+      el('button', { type: 'button', textContent: 'Back', onclick: () => { if (visited.length > 1) { visited.pop(); go(visited.at(-1), true); } } }), address,
+      el('button', { className: 'main', textContent: 'Open' }),
+      el('button', { type: 'button', textContent: 'Ask about it', onclick: () => { const url = address.value; newChat(); $('input').value = url + ' '; $('input').focus(); } })),
+    note, page);
+}
+
 async function openKeys() {
   const mine = navigate();
   current = null;
@@ -500,12 +574,21 @@ async function openSettings() {
     const note = el('div', { className: 'dim', role: 'status' });
     const name = el('input', { value: s.name, maxLength: 30, id: 'aiName' });
     const instructions = el('textarea', { rows: 5, maxLength: 2000, value: s.instructions, id: 'instructions', placeholder: 'For example: be sarcastic and funny. I mostly write Lua.' });
+    const choose = (id, options, value) => {
+      const select = el('select', { id }, ...options.map(([v, textContent]) => el('option', { value: v, textContent })));
+      select.value = value;
+      return select;
+    };
+    const style = choose('style', [['friendly', 'Friendly'], ['chill', 'Chill'], ['funny', 'Funny'], ['sarcastic', 'Sarcastic'], ['blunt', 'Blunt'], ['professional', 'Professional'], ['teacher', 'Teacher'], ['pirate', 'Pirate']], s.style);
+    const emojis = choose('emojis', [['none', 'None'], ['few', 'A few'], ['lots', 'Lots']], s.emojis);
     const length = el('select', { id: 'length' }, ...[['short', 'Short'], ['normal', 'Normal'], ['long', 'Long and detailed']].map(([value, textContent]) => el('option', { value, textContent })));
     length.value = s.length;
     const creativity = el('input', { type: 'range', min: 0, max: 1.5, step: 0.1, value: s.creativity, id: 'creativity' });
     const toggles = Object.entries({
-      revise: 'Always revise: check and rewrite every answer (takes about twice as long)',
+      revise: 'Always revise: check every answer and rewrite it if needed',
       moods: 'Moods: let feelings color how it talks',
+      browsing: 'Browser: open web addresses you mention',
+      mind: 'Mind: think over what you tell it when nobody is talking',
       lookups: 'Look things up: check Wikipedia for general questions',
       learning: 'Learn from chats: save facts from what you say',
     }).map(([key, text]) => [key, el('input', { type: 'checkbox', checked: s[key] }), text]);
@@ -518,18 +601,20 @@ async function openSettings() {
       el('p', { className: 'dim', textContent: 'These apply to the key you are signed in with. To set up the AI in a game, sign in with that game\'s key.' }),
       ...field('aiName', 'Name', name),
       ...field('instructions', 'Personality and instructions', instructions),
+      ...field('style', 'How it talks', style),
+      ...field('emojis', 'Emojis', emojis),
       ...field('length', 'Answer length', length),
       ...field('creativity', 'Creativity', creativity, 'Left is steady and exact. Right is wilder and makes more mistakes.'),
       el('h2', { textContent: 'Behavior' }),
       ...toggles.map(([, input, text]) => el('label', { className: 'check', style: 'margin-bottom: 6px' }, input, text)),
       el('div', { className: 'row' },
         el('button', { className: 'main', textContent: 'Save', onclick: () => put({
-          name: name.value.trim(), instructions: instructions.value.trim(), length: length.value, creativity: Number(creativity.value),
+          name: name.value.trim(), instructions: instructions.value.trim(), style: style.value, emojis: emojis.value, length: length.value, creativity: Number(creativity.value),
           ...Object.fromEntries(toggles.map(([key, input]) => [key, input.checked])),
         }, 'Saved.') }),
         el('button', { textContent: 'Reset to defaults', onclick: async () => {
           if (!confirm('Put every setting above back to how it started?')) return;
-          await put({ name: 'Hizuku', instructions: '', length: 'normal', creativity: 0.7, slow: false, revise: true, moods: true, lookups: true, learning: true }, '');
+          await put({ name: 'Hizuku', instructions: '', style: 'friendly', emojis: 'few', length: 'normal', creativity: 0.7, slow: false, browsing: true, mind: true, revise: true, moods: true, lookups: true, learning: true }, '');
           await refresh().catch(() => {});
           openSettings();
         } })), note);
@@ -579,11 +664,11 @@ async function ask(text) {
   $('view').append(status);
   $('send').textContent = 'Stop';
   toBottom();
-  let reply = '';
+  let reply = '', answered = false;
   try {
     const res = await api('chat', { method: 'POST', body: text === null ? { regenerate: true, conversation_id: current } : { message: text, conversation_id: current ?? undefined }, signal: abort.signal });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buffer = '', finished = false;
+    let buffer = '', finished = false, describe;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -593,9 +678,8 @@ async function ask(text) {
       for (const raw of events) {
         const event = JSON.parse(raw.slice(6));
         if (event.type === 'error') throw new Error(event.error);
-        if (event.type === 'status') status.textContent = { queue: 'Waiting for another chat to finish...', search_wikipedia: 'Looking it up on Wikipedia...', remember: 'Learning from this...', think: 'Thinking it through...', files: 'Working with your files...', revise: 'Revising...' }[event.tool] ?? 'Working...';
+        if (event.type === 'status') status.textContent = { queue: 'Waiting for another chat to finish...', search_wikipedia: 'Looking it up on Wikipedia...', browse: 'Reading the page...', think: 'Thinking it through...', files: 'Working with your files...', revise: 'Revising...' }[event.tool] ?? 'Working...';
         if (event.tool === 'revise') box.classList.add('stale');
-        if (event.tool === 'remember') box.classList.remove('stale');
         if (event.type === 'reset') { reply = ''; box.classList.remove('stale'); }
         if (event.type === 'text') {
           const s = $('scroll'), pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
@@ -604,27 +688,34 @@ async function ask(text) {
           if (pinned) toBottom();
         }
         if (event.type === 'done') {
-          finished = true;
+          finished = answered = true;
           box.classList.remove('stale');
           render(box, event.text);
           if (mine === view) current = event.conversation_id;
           const links = event.sources.filter((s) => /^https?:\/\//.test(s.url));
           if (links.length) box.append(el('div', { className: 'dim' }, 'Sources: ', ...links.flatMap((s, i) =>
             [i ? ', ' : '', el('a', { href: s.url, textContent: s.title, target: '_blank', rel: 'noopener noreferrer' })])));
-          const notes = [event.revised && 'Revised', event.learned && 'Learned ' + event.learned + (event.learned === 1 ? ' fact' : ' facts') + (event.learned_ms === null ? '' : ' in ' + event.learned_ms.toFixed(2) + ' ms')].filter(Boolean);
-          if (notes.length) box.append(el('div', { className: 'dim', textContent: notes.join(' · ') }));
+          const note = box.appendChild(el('div', { className: 'dim' }));
+          const facts = (l) => l.learned && 'Learned ' + l.learned + (l.learned === 1 ? ' fact' : ' facts') + (l.learned_ms === null ? '' : ' in ' + l.learned_ms.toFixed(2) + ' ms');
+          describe = (l) => { note.textContent = [event.revised && 'Revised', facts(l)].filter(Boolean).join(' · '); };
+          describe(event);
           showMood(event.mood);
           if (mine === view) { addActions(box, event.text); event.changes.forEach(addChange); }
+          // The answer is in. Typing can go on while it learns from the message.
+          status.remove();
+          if (running === abort) { running = null; $('send').textContent = 'Send'; }
+          refresh().catch(() => {});
         }
+        if (event.type === 'learned') { describe(event); showMood(event.mood); }
       }
     }
     if (!finished) throw new Error('The connection dropped before the reply finished.');
   } catch (e) {
-    if (mine === view) showError(e.name === 'AbortError' ? new Error(text === null ? 'Stopped. The earlier answer is still saved.' : 'Stopped. This message was not saved to the chat.') : e);
+    if (mine === view && !answered) showError(e.name === 'AbortError' ? new Error(text === null ? 'Stopped. The earlier answer is still saved.' : 'Stopped. This message was not saved to the chat.') : e);
   } finally {
     status.remove();
     if (running === abort) { running = null; $('send').textContent = 'Send'; }
-    refresh().catch(() => {});
+    if (!answered) refresh().catch(() => {});
   }
 }
 
@@ -646,6 +737,8 @@ $('memory').onclick = openMemory;
 $('code').onclick = openCode;
 $('settings').onclick = openSettings;
 $('keys').onclick = openKeys;
+$('mind').onclick = openMind;
+$('browser').onclick = () => openBrowser();
 $('slow').onchange = async (e) => {
   try { await api('settings', { method: 'PUT', body: { slow: e.target.checked } }); } catch (error) { e.target.checked = !e.target.checked; showError(error); }
 };

@@ -8,6 +8,7 @@ import { showMood } from './feelings.js';
 import { FileError, Files } from './files.js';
 import { Jobs } from './jobs.js';
 import { badSetting } from './settings.js';
+import { PageError } from './browser.js';
 import { readArticle } from './wikipedia.js';
 
 const MAX_BODY = 20 * 1024 * 1024;
@@ -112,7 +113,13 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     };
     try {
-      write({ type: 'done', ...(await bot.chat({ ...args, onEvent: write })) });
+      const result = await bot.chat({ ...args, onEvent: write });
+      write({ type: 'done', ...result });
+      // The answer is complete. What was learned from the message follows when it is known.
+      if (result.learning) {
+        const learned = await result.learning;
+        write({ type: 'learned', learned: learned + result.learned, learned_ms: result.learned_ms, mood: showMood(store.mood(key.id)) });
+      }
     } catch (error) {
       if (!res.headersSent) throw error;
       write({ type: 'error', error: describeError(error).message });
@@ -228,6 +235,23 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
       case 'GET memory': {
         const q = url.searchParams.get('q');
         return send(res, 200, await (q ? bot.memory.recall(q, key.id, 50) : bot.memory.recent(key.id)));
+      }
+      case 'GET mind':
+        return send(res, 200, { mood: showMood(store.mood(key.id)), thoughts: store.thoughts(key.id) });
+      case 'POST mind':
+        return send(res, 200, { added: await bot.mind.think(key.id), thoughts: store.thoughts(key.id) });
+      case 'DELETE mind/:id':
+        if (!/^\d{1,15}$/.test(id) || !store.forgetThought(Number(id), key.id)) throw new ChatError(404, 'Thought not found.');
+        return send(res, 200, { deleted: true });
+      case 'POST browse': {
+        const { url: address } = await readJson(req);
+        if (typeof address !== 'string' || address.length > 2000) throw new ChatError(400, 'url must be a web address.');
+        try {
+          return send(res, 200, await bot.browser.open(/^https?:\/\//i.test(address.trim()) ? address.trim() : `https://${address.trim()}`));
+        } catch (error) {
+          if (error instanceof PageError) throw new ChatError(422, error.message);
+          throw error;
+        }
       }
       case 'GET memory-size':
         return send(res, 200, { things: await bot.memory.count(key.id) });

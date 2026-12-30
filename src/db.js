@@ -46,6 +46,16 @@ CREATE TABLE IF NOT EXISTS vectors (
   fact_id INTEGER PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
   vector BLOB NOT NULL
 );
+-- Hizuku's own thoughts about what one user has told it.
+CREATE TABLE IF NOT EXISTS thoughts (
+  id INTEGER PRIMARY KEY,
+  key_id TEXT NOT NULL REFERENCES keys(id),
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  UNIQUE (key_id, text)
+);
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
   key_id TEXT NOT NULL REFERENCES keys(id),
@@ -197,6 +207,36 @@ export class Store {
       .run(name, JSON.stringify(value));
   }
 
+  // --- Mind ---------------------------------------------------------------
+
+  thoughts(keyId) {
+    return this.db.prepare('SELECT id, kind, text, used, created_at FROM thoughts WHERE key_id = ? ORDER BY id DESC').all(keyId);
+  }
+
+  /** Saves new thoughts and keeps only the newest 100. */
+  addThoughts(keyId, thoughts) {
+    const insert = this.db.prepare('INSERT OR IGNORE INTO thoughts (key_id, kind, text, created_at) VALUES (?, ?, ?, ?)');
+    let added = 0;
+    for (const t of thoughts) added += Number(insert.run(keyId, t.kind, t.text, Date.now()).changes);
+    this.db
+      .prepare('DELETE FROM thoughts WHERE key_id = ?1 AND id NOT IN (SELECT id FROM thoughts WHERE key_id = ?1 ORDER BY id DESC LIMIT 100)')
+      .run(keyId);
+    return added;
+  }
+
+  useThought(id) {
+    this.db.prepare('UPDATE thoughts SET used = 1 WHERE id = ?').run(id);
+  }
+
+  forgetThought(id, keyId) {
+    return this.db.prepare('DELETE FROM thoughts WHERE id = ? AND key_id = ?').run(id, keyId).changes > 0;
+  }
+
+  /** What one user has taught, newest first, after a given fact. */
+  factsBy(author, after, limit) {
+    return this.db.prepare('SELECT id, text FROM facts WHERE author = ? AND id > ? ORDER BY id DESC LIMIT ?').all(author, after, limit);
+  }
+
   // --- Memory -------------------------------------------------------------
 
   /** Saves facts in one transaction. Duplicates and anything that looks like a credential are skipped. */
@@ -224,6 +264,13 @@ export class Store {
       }
     });
     return result;
+  }
+
+  /** Whether a fact is already known in the same words, ignoring order and little words. */
+  knows(text, keyId) {
+    const words = (t) => [...new Set((t.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => !STOPWORDS.has(w) && w !== 'user' && w !== 's'))].sort().join(' ');
+    const wanted = words(text);
+    return this.recall(text, keyId, 5).some((f) => words(f.text) === wanted);
   }
 
   recall(query, keyId, limit = 12) {
