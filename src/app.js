@@ -1,7 +1,9 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { ChatError } from './bot.js';
+import { ChatError, publicChange } from './bot.js';
 import { MAX_INSTRUCTIONS } from './db.js';
+import { showMood } from './feelings.js';
+import { FileError, Files } from './files.js';
 
 const MAX_BODY = 20 * 1024 * 1024;
 const MAX_MESSAGE = 200_000;
@@ -31,12 +33,13 @@ function send(res, status, body) {
 }
 
 function describeError(error) {
-  if (error instanceof ChatError) return { status: error.status, message: error.message };
+  if (error instanceof ChatError || error instanceof FileError) return { status: error.status, message: error.message };
   console.error(error);
   return { status: 500, message: 'Something went wrong. Check the server log.' };
 }
 
-export function createApp({ store, bot, tokenLimit }) {
+/** onFolder applies the folder an admin picks for Hizuku to use, or null to turn file access off. */
+export function createApp({ store, bot, tokenLimit, onFolder = () => {} }) {
   async function chat(req, res, key) {
     const { message, conversation_id: conversationId, regenerate = false, revise, stream = true } = await readJson(req);
     if (typeof regenerate !== 'boolean') throw new ChatError(400, 'regenerate must be true or false.');
@@ -98,6 +101,7 @@ export function createApp({ store, bot, tokenLimit }) {
           admin: !!key.admin,
           tokens_used: key.tokens_used,
           token_limit: key.token_limit,
+          mood: showMood(JSON.parse(key.mood)),
         });
       case 'GET settings':
         return send(res, 200, { revise: !!key.revise, instructions: key.instructions });
@@ -126,6 +130,7 @@ export function createApp({ store, bot, tokenLimit }) {
       case 'DELETE conversations/:id':
         if (bot.busy.has(id)) throw new ChatError(409, 'Hizuku is still answering in this conversation.');
         if (!store.deleteConversation(id, key.id)) throw new ChatError(404, 'Conversation not found.');
+        bot.files?.drop(key.id, id);
         return send(res, 200, { deleted: true });
       case 'GET memory': {
         const q = url.searchParams.get('q');
@@ -164,6 +169,31 @@ export function createApp({ store, bot, tokenLimit }) {
         }
         if (!store.forgetProject(project, key)) throw new ChatError(404, 'Project not found, or not yours to delete.');
         return send(res, 200, { deleted: true });
+      }
+    }
+
+    if (resource === 'files' || resource === 'changes') {
+      if (!key.admin) throw new ChatError(403, 'Only admin keys can use files.');
+      const { method } = req;
+      if (resource === 'files' && !id) {
+        if (method === 'GET') return send(res, 200, { folder: bot.files?.root ?? null });
+        if (method === 'PUT') {
+          const { folder } = await readJson(req);
+          await onFolder(folder === null ? null : await Files.checkRoot(folder));
+          return send(res, 200, { folder: bot.files?.root ?? null });
+        }
+      }
+      if (resource === 'changes' && bot.files) {
+        if (method === 'GET' && !id) {
+          return send(res, 200, bot.files.pendingFor(key.id, url.searchParams.get('conversation_id')).map(publicChange));
+        }
+        if (method === 'POST' && id) {
+          const { approve } = await readJson(req);
+          if (typeof approve !== 'boolean') throw new ChatError(400, 'approve must be true or false.');
+          if (approve) await bot.files.approve(id, key.id);
+          else bot.files.reject(id, key.id);
+          return send(res, 200, { approved: approve });
+        }
       }
     }
 

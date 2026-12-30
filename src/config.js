@@ -6,6 +6,7 @@ export const config = {
   db: env.HIZUKU_DB || 'data/hizuku.db',
   brain: env.HIZUKU_BRAIN || 'hf:unsloth/Qwen3-4B-Instruct-2507-GGUF/Qwen3-4B-Instruct-2507-Q4_K_M.gguf',
   brainDir: env.HIZUKU_BRAIN_DIR || 'data/models',
+  files: env.HIZUKU_FILES || 'hizuku-files',
   contextSize: Number(env.HIZUKU_CONTEXT || 8192),
   tokenLimit: Number(env.HIZUKU_TOKEN_LIMIT || DEFAULT_TOKEN_LIMIT),
   host: env.HOST || '127.0.0.1',

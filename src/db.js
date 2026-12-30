@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS keys (
   revoked_at INTEGER
 );
 -- private_to is '' for facts every user can recall, else the owning key id.
+CREATE TABLE IF NOT EXISTS options (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS facts (
   id INTEGER PRIMARY KEY,
   text TEXT NOT NULL,
@@ -101,6 +102,7 @@ export class Store {
     // Columns added after the first release, for databases made before them.
     const columns = new Set(this.db.prepare('PRAGMA table_info(keys)').all().map((c) => c.name));
     if (!columns.has('revise')) this.db.exec('ALTER TABLE keys ADD COLUMN revise INTEGER NOT NULL DEFAULT 1');
+    if (!columns.has('mood')) this.db.exec("ALTER TABLE keys ADD COLUMN mood TEXT NOT NULL DEFAULT 'null'");
     if (!columns.has('instructions')) this.db.exec("ALTER TABLE keys ADD COLUMN instructions TEXT NOT NULL DEFAULT ''");
     this.insertFact = this.db.prepare(
       `INSERT INTO facts (text, hash, private_to, author, created_at) VALUES (?, ?, ?, ?, ?)
@@ -156,6 +158,26 @@ export class Store {
 
   saveSettings(keyId, { revise, instructions }) {
     this.db.prepare('UPDATE keys SET revise = ?, instructions = ? WHERE id = ?').run(revise ? 1 : 0, instructions, keyId);
+  }
+
+  mood(keyId) {
+    return JSON.parse(this.db.prepare('SELECT mood FROM keys WHERE id = ?').get(keyId).mood);
+  }
+
+  saveMood(keyId, mood) {
+    this.db.prepare('UPDATE keys SET mood = ? WHERE id = ?').run(JSON.stringify(mood), keyId);
+  }
+
+  /** App-wide options, set by an admin. */
+  option(name) {
+    const row = this.db.prepare('SELECT value FROM options WHERE name = ?').get(name);
+    return row && JSON.parse(row.value);
+  }
+
+  saveOption(name, value) {
+    this.db
+      .prepare('INSERT INTO options (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value')
+      .run(name, JSON.stringify(value));
   }
 
   addUsage(keyId, tokens) {
