@@ -89,6 +89,7 @@
     <button class="main" id="new">New chat</button>
     <div class="nav"><button id="memory">Memory</button><button id="code">Code</button><button id="settings">Settings</button></div>
     <div class="nav"><button id="desktop">Desktop</button><button id="keys" hidden>API keys</button></div>
+    <button id="hyper">HyperCode</button>
     <div class="nav"><button id="mind">Mind</button><button id="browser">Browser</button></div>
     <input id="find" type="search" placeholder="Search chats" aria-label="Search chats">
     <div id="list"></div>
@@ -752,6 +753,7 @@ $('code').onclick = openCode;
 $('settings').onclick = openSettings;
 $('keys').onclick = openKeys;
 $('mind').onclick = openMind;
+$('hyper').onclick = () => open('/hypercode', '_blank');
 $('browser').onclick = () => openBrowser();
 $('slow').onchange = async (e) => {
   try { await api('settings', { method: 'PUT', body: { slow: e.target.checked } }); } catch (error) { e.target.checked = !e.target.checked; showError(error); }

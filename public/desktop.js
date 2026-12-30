@@ -31,47 +31,10 @@ const blobOf = (file) => (typeof file.data === 'string' ? new Blob([file.data], 
 const saved = (key, fallback) => { try { return JSON.parse(localStorage.getItem('desktop-' + key)) ?? fallback; } catch { return fallback; } };
 const remember = (key, value) => localStorage.setItem('desktop-' + key, JSON.stringify(value));
 
-// --- Running code, in a sandboxed frame --------------------------------------
+// --- Running code (see runner-client.js) ---------------------------------------
 
-const LANGUAGES = { javascript: 'JavaScript', typescript: 'TypeScript', python: 'Python', lua: 'Lua', html: 'HTML' };
 const BY_EXTENSION = { js: 'javascript', mjs: 'javascript', ts: 'typescript', py: 'python', lua: 'lua', html: 'html', htm: 'html' };
 const languageOf = (name) => BY_EXTENSION[name.split('.').pop().toLowerCase()];
-
-/** Makes a runner. run() resolves when the code ends; onOut receives its output. */
-function createRunner(onOut) {
-  const frame = el('iframe', { src: '/runner', title: 'Program window' });
-  frame.setAttribute('sandbox', 'allow-scripts allow-modals');
-  let finish = null;
-  let ready;
-  const loaded = new Promise((r) => { ready = r; });
-  const listen = ({ source, data }) => {
-    if (source !== frame.contentWindow) return;
-    if (data.type === 'ready') ready();
-    if (data.type === 'out') onOut(data.text);
-    if (data.type === 'error') onOut(data.text + '\n');
-    if (data.type === 'done' || data.type === 'error') { finish?.(); finish = null; }
-  };
-  addEventListener('message', listen);
-  return {
-    frame,
-    async run(lang, code, input = '') {
-      await loaded;
-      if (lang === 'typescript') {
-        const res = await fetch('/v1/strip-types', {
-          method: 'POST', headers: { authorization: 'Bearer ' + localStorage.getItem('hizuku-key') }, body: JSON.stringify({ code }),
-        });
-        const body = await res.json();
-        if (!res.ok) return onOut(body.error + '\n');
-        ({ code } = body);
-        lang = 'javascript';
-      }
-      finish?.();
-      await new Promise((r) => { finish = r; frame.contentWindow.postMessage({ lang, code, input }, '*'); });
-    },
-    stop: () => frame.contentWindow.postMessage({ lang: 'stop', code: '' }, '*'),
-    close: () => removeEventListener('message', listen),
-  };
-}
 
 // --- Windows -----------------------------------------------------------------
 

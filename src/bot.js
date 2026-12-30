@@ -282,7 +282,7 @@ export class Bot {
 
   async runStudy() {
     const quiet = async () => {
-      while (this.busy.size || this.brain.waiting > 0) await new Promise((r) => { setTimeout(r, 40); });
+      while (this.busy.size || this.brain.waiting > 0 || this.brain.writing > 0) await new Promise((r) => { setTimeout(r, 40); });
       this.pause = new AbortController();
       return this.pause.signal;
     };

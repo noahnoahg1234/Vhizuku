@@ -104,6 +104,8 @@ export class Brain {
     this.learnSequence = learnContext.getSequence();
     this.queue = Promise.resolve();
     this.waiting = 0;
+    this.writing = 0;
+    this.writers = null;
   }
 
   /** Models that can think out loud do so in replies when asked to, and never in the fixed-format steps. */
@@ -148,6 +150,51 @@ export class Brain {
       maxTokens: 700,
       signal,
     });
+  }
+
+  /**
+   * Writes for HyperCode. Several of these run side by side, apart from the chat, and share the work of each step.
+   * The extra memory is only taken while there is something to write.
+   */
+  async write({ system, prompt, maxTokens, signal, onText }) {
+    this.writing++;
+    clearTimeout(this.writersTimer);
+    try {
+      this.writers ??= (async () => {
+        const sequences = this.llama.gpu ? 8 : 4;
+        const context = await this.model.createContext({ contextSize: { max: 2560 }, sequences });
+        return { context, free: Array.from({ length: sequences }, () => context.getSequence()), queue: [] };
+      })();
+      const writers = await this.writers;
+      const sequence = writers.free.pop() ?? (await new Promise((r) => { writers.queue.push(r); }));
+      try {
+        signal?.throwIfAborted();
+        const session = new LlamaChatSession({ contextSequence: sequence, chatWrapper: this.quiet, systemPrompt: system });
+        try {
+          return await session.prompt(prompt, { maxTokens, temperature: 0.3, topP: 0.9, signal, onTextChunk: onText });
+        } finally {
+          session.dispose({ disposeSequence: false });
+        }
+      } finally {
+        const next = writers.queue.shift();
+        if (next) next(sequence);
+        else writers.free.push(sequence);
+      }
+    } catch (error) {
+      // A context that could not be made is tried again next time.
+      if (this.writers) await this.writers.catch(() => { this.writers = null; });
+      throw error;
+    } finally {
+      this.writing--;
+      if (!this.writing) {
+        this.writersTimer = setTimeout(async () => {
+          const old = await this.writers;
+          this.writers = null;
+          await old?.context.dispose();
+        }, 60_000);
+        this.writersTimer.unref();
+      }
+    }
   }
 
   /** How a message makes Hizuku feel, as one of FEELINGS. */

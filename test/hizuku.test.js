@@ -20,6 +20,7 @@ import { currentMood, react } from '../src/feelings.js';
 import { Files, mentionsFiles } from '../src/files.js';
 import { instantFacts, splitThings } from '../src/learn.js';
 import { evaluate, solveSums } from '../src/math.js';
+import { HyperCode, readBlocks, readPiece } from '../src/hypercode.js';
 import { LinuxFiles } from '../src/vm.js';
 import { Memory } from '../src/memory.js';
 import { containsSecret } from '../src/secrets.js';
@@ -32,9 +33,12 @@ let requests = [];
 let learnable = [];
 let plan = [];
 let thoughts = [];
+let writer = null;
 const brain = {
   canRevise: () => true,
   waiting: 0,
+  writing: 0,
+  write: async (request) => writer(request),
   feel: async () => 'calm',
   think: async () => thoughts,
   fits: () => true,
@@ -496,7 +500,7 @@ test('pages: the runner is sandboxed and only listed files are served', async ()
   const policy = runner.headers.get('content-security-policy');
   assert.match(policy, /^sandbox allow-scripts allow-modals;/);
   assert.ok(policy.includes(`connect-src ${base}/vendor/;`));
-  for (const path of ['/', '/desktop', '/desktop.js', '/vm', '/roblox/Hizuku.lua', '/vendor/pyodide.asm.wasm', '/vendor/seabios.bin']) assert.equal((await get(path)).status, 200, path);
+  for (const path of ['/', '/desktop', '/desktop.js', '/hypercode', '/hypercode.js', '/runner-client.js', '/vm', '/roblox/Hizuku.lua', '/vendor/pyodide.asm.wasm', '/vendor/seabios.bin']) assert.equal((await get(path)).status, 200, path);
   for (const path of ['/vendor/../package.json', '/vendor/x.js', '/vm/linux', '/data/hizuku.db']) assert.notEqual((await get(path)).status, 200, path);
   assert.equal((await get('/desktop')).headers.get('access-control-allow-origin'), null);
   assert.equal((await api(bob.key, 'POST', 'strip-types', { code: 'let a: number = 1' })).body.code.includes('number'), false);
@@ -782,6 +786,50 @@ test('facts that arrive while meanings are worked out are not missed', async () 
   assert.equal(memory.vectors.size, 1);
   await memory.close();
   s.close();
+});
+
+test('HyperCode plans different pieces and stops at the limit', async () => {
+  assert.deepEqual(readPiece('3. `add_item(bag, item)` - adds an item to the bag'), { name: 'add_item', signature: 'add_item(bag, item)', does: 'adds an item to the bag' });
+  assert.equal(readPiece('**total(bag) -> int**: sums the weights').signature, 'total(bag)');
+  for (const bad of ['Here are the functions:', 'add - no brackets', '', 'print("x")']) assert.equal(readPiece(bad), null, bad);
+  assert.deepEqual(readBlocks('Hi\n```lua\na\n```\nand\n```\nb'), ['a', 'b']);
+  assert.deepEqual(readBlocks('x = 1'), ['x = 1']);
+
+  const found = [];
+  let aborted = false;
+  const hyper = new HyperCode({ write: async ({ onText, signal }) => {
+    signal.addEventListener('abort', () => { aborted = true; });
+    for (const t of ['one(a) - does the first', ' thing\nONE(b) - same name again\nmain() - the main function\ntwo(', 'b) - does the second\nthree(c) - does the third\n', 'four(d) - never reached\n']) {
+      signal.throwIfAborted();
+      onText(t);
+    }
+  } });
+  assert.equal(await hyper.plan({ goal: 'g', lang: 'lua', agents: 3, onPiece: (p) => found.push(p.name) }), 3);
+  assert.deepEqual(found, ['one', 'two', 'three']);
+  assert.ok(aborted);
+});
+
+test('HyperCode endpoints', async () => {
+  const goal = { goal: 'a calculator', lang: 'python' };
+  const post = (step, body) => api(bob.key, 'POST', `hyper/${step}`, { ...goal, ...body });
+  const asked = [];
+  writer = async (request) => { asked.push(request.prompt); return '```python\ndef add(a, b): return a + b\n```\n```python\nassert add(1, 2) == 3\n```'; };
+  const piece = { signature: 'add(a, b)', does: 'adds two numbers' };
+  assert.deepEqual((await post('piece', { piece })).body, { code: 'def add(a, b): return a + b', tests: 'assert add(1, 2) == 3' });
+  await post('piece', { piece, code: 'x', tests: 'y', problem: 'NameError: zork' });
+  assert.match(asked[1], /failed with:\nNameError: zork/);
+  assert.equal((await post('main', { pieces: [{ ...piece, example: 'assert add(1, 2) == 3' }] })).body.code, 'def add(a, b): return a + b');
+  assert.match(asked[2], /add\(a, b\) - adds two numbers\n {2}tested with: assert add\(1, 2\) == 3/);
+  for (const [step, body] of [['piece', {}], ['main', { pieces: Array(21).fill(piece) }], ['plan', { agents: 21 }], ['plan', { agents: 1, lang: 'toString' }], ['plan', { agents: 1, goal: '' }]]) assert.equal((await post(step, body)).status, 400, step);
+  assert.equal((await post('constructor', {})).status, 404);
+  assert.equal((await api('hzk_bad', 'POST', 'hyper/plan', goal)).status, 401);
+
+  writer = async ({ onText }) => { onText('add(a, b) - adds two numbers\n'); throw new Error('secret detail'); };
+  const res = await fetch(`${base}/v1/hyper/plan`, { method: 'POST', headers: { authorization: `Bearer ${bob.key}` }, body: JSON.stringify({ ...goal, agents: 5 }) });
+  const text = await res.text();
+  assert.match(text, /"piece":\{"name":"add"/);
+  assert.match(text, /"error"/);
+  assert.doesNotMatch(text, /secret detail/);
 });
 
 test('warming up leaves nothing behind', () => {

@@ -48,6 +48,14 @@ Open it with the Desktop button. Switch between PC and phone at the bottom right
 
 Desktop files and notes are stored in that browser only.
 
+## HyperCode
+
+Describe a small program and up to 20 agents build it. Each writes a different function with tests, runs them in its own sandboxed emulator and fixes its mistakes, up to three tries. A last agent joins the pieces that passed and runs the result. Python, JavaScript and Lua.
+
+- The agents share one brain. Several write at the same time and up to five emulators run at once; the rest wait their turn. On a 4-core machine without a graphics card, six agents took about four minutes, so 20 take a good while.
+- They write their own tests, and nobody tests the idea as a whole. Read the result before you rely on it.
+- Keep the page open while they work. Chat still answers, but slower.
+
 ## Roblox Studio
 
 The API keys page has the module and a copy button; it is also in `roblox/Hizuku.lua`. Turn on Allow HTTP Requests in Game Settings, put the module in ServerScriptService, and:
@@ -83,6 +91,7 @@ Send `Authorization: Bearer hzk_...` with every request.
 | `GET`, `PUT /v1/files` `{folder}` | The folder Hizuku can use, or `null` to turn files off (admin only) |
 | `GET /v1/changes?conversation_id=`, `POST /v1/changes/:id` `{approve}` | File changes waiting for a decision (admin only) |
 | `POST /v1/learn` `{text}` or `{topic}`, with `private?` | Learn a whole text, or a Wikipedia article |
+| `POST /v1/hyper/plan`, `/v1/hyper/piece`, `/v1/hyper/main` | HyperCode's steps: plan functions, write or fix one, join them. The caller runs the code |
 | `GET /v1/mind`, `POST /v1/mind`, `DELETE /v1/mind/:id` | See its thoughts, make it think now, forget a thought |
 | `POST /v1/browse` `{url}` | Read a public page as `{title, text, links}` |
 | `GET`, `PUT /v1/settings` `{name?, instructions?, style?, emojis?, length?, creativity?, slow?, revise?, moods?, browsing?, mind?, lookups?, learning?}` | Your settings. `PUT` changes only what you send |

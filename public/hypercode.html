@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HyperCode</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f8f7; --panel: #ebeeec; --line: #cfd6d2; --text: #17211d; --dim: #5a6962; --accent: #0c6b52; --on-accent: #fff; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121715; --panel: #1b2220; --line: #323d39; --text: #e6ece9; --dim: #98a7a0; --accent: #63d3ac; --on-accent: #06251b; --bad: #ff8a80; } }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; padding: 24px 20px 60px; }
+  h1 { margin: 0; font-size: 28px; } h2 { font-size: 19px; margin: 28px 0 10px; }
+  button, input, textarea, select { font: inherit; color: inherit; }
+  button, a.button { cursor: pointer; border: 1px solid var(--line); background: transparent; border-radius: 8px; padding: 8px 14px; text-decoration: none; color: inherit; }
+  button.main { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  input, textarea, select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
+  textarea { width: 100%; resize: vertical; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  .dim { color: var(--dim); font-size: 14px; }
+  #agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 12px; margin-top: 14px; }
+  .agent { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  .agent b { overflow-wrap: anywhere; }
+  .agent p { margin: 4px 0 8px; font-size: 14px; }
+  .state { font-size: 14px; font-weight: 600; }
+  .passed .state { color: var(--accent); } .failed .state { color: var(--bad); }
+  pre { background: var(--panel); border-radius: 8px; padding: 10px; margin: 8px 0 0; overflow: auto; max-height: 320px; font: 13px/1.5 ui-monospace, monospace; }
+  summary { cursor: pointer; font-size: 14px; color: var(--dim); }
+  #emulators { position: fixed; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="row" style="margin: 0; justify-content: space-between"><h1>HyperCode</h1><a class="button" href="/">Back to chat</a></div>
+  <p class="dim">Up to 20 agents build your program together. Each one writes a different function, tests it in its own emulator and fixes its mistakes. Then one joins the pieces that passed.</p>
+  <form id="form">
+    <label for="goal">What should they build?</label>
+    <textarea id="goal" rows="3" required maxlength="1500" placeholder="A text adventure inventory with items, weights, prices and trading"></textarea>
+    <div class="row">
+      <label>Language <select id="lang"><option value="python">Python</option><option value="javascript">JavaScript</option><option value="lua">Lua</option></select></label>
+      <label>Agents <input id="count" type="number" min="1" max="20" value="20" style="width: 80px"></label>
+      <button class="main" id="go">Start</button>
+      <button type="button" id="stop" disabled>Stop</button>
+    </div>
+  </form>
+  <p id="status" role="status"></p>
+  <div id="agents"></div>
+  <section id="result" hidden>
+    <h2>Finished program</h2>
+    <p id="verdict"></p>
+    <div class="row" style="margin: 0"><button id="copy">Copy code</button><button id="desktop">Open in Desktop</button></div>
+    <pre id="program"></pre>
+    <h2>What it printed</h2>
+    <pre id="output"></pre>
+  </section>
+</main>
+<div id="emulators" aria-hidden="true"></div>
+<script src="/runner-client.js"></script>
+<script src="/hypercode.js"></script>
+</body>
+</html>
