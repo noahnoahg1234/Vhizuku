@@ -3,6 +3,8 @@ import { Bot } from './bot.js';
 import { Brain } from './brain.js';
 import { BRAINS } from './brains.js';
 import { config } from './config.js';
+import { Embedder } from './embedder.js';
+import { Memory } from './memory.js';
 import { Store } from './db.js';
 import { Files } from './files.js';
 import { LinuxFiles } from './vm.js';
@@ -22,8 +24,20 @@ if (!store.hasAdmin()) {
 }
 
 const dataDir = dirname(resolve(config.db));
+
+const memory = new Memory({ store, directory: join(dataDir, 'memory'), isBusy: () => brain.waiting > 0 });
+if (config.meaning) {
+  Embedder.load(brain.llama, config.brainDir).then(
+    (embedder) => {
+      memory.useEmbedder(embedder);
+      console.log('Memory can now search by meaning.');
+    },
+    (error) => console.error(`Memory only matches words for now, because the meaning model did not load: ${error.message}`),
+  );
+}
+
 const openFolder = (root) =>
-  root && new Files({ root, blocked: [resolve(config.db), join(dataDir, 'trash'), resolve('data')], trash: join(dataDir, 'trash') });
+  root && new Files({ root, blocked: [resolve(config.db), join(dataDir, 'memory'), join(dataDir, 'trash'), resolve('data')], trash: join(dataDir, 'trash') });
 
 // The folder picked in Settings wins; null means an admin turned file access off.
 let folder = store.option('folder');
@@ -31,7 +45,7 @@ if (folder === undefined) {
   folder = resolve(config.files);
   mkdirSync(folder, { recursive: true });
 }
-const bot = new Bot({ brain, store, files: openFolder(folder) });
+const bot = new Bot({ brain, store, memory, files: openFolder(folder) });
 bot.warmUp();
 const onFolder = (root) => {
   store.saveOption('folder', root);

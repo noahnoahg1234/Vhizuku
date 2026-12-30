@@ -7,7 +7,6 @@ import { BRAINS } from './brains.js';
 import { showMood } from './feelings.js';
 import { FileError, Files } from './files.js';
 import { Jobs } from './jobs.js';
-import { splitThings } from './learn.js';
 import { badSetting } from './settings.js';
 import { readArticle } from './wikipedia.js';
 
@@ -95,12 +94,6 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
       throw new ChatError(400, 'user must be 1 to 64 letters, digits or . _ @ -');
     }
     return { key, user, conversationId, text: message, regenerate, revise };
-  }
-
-  function learnText(text, prefix, key, isPrivate) {
-    const start = performance.now();
-    const result = store.learn(splitThings(text, prefix), { author: key.id, isPrivate });
-    return { ...result, ms: performance.now() - start };
   }
 
   async function chat(req, res, key) {
@@ -234,14 +227,14 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
         return send(res, 200, { deleted: true });
       case 'GET memory': {
         const q = url.searchParams.get('q');
-        return send(res, 200, q ? store.recall(q, key.id, 50) : store.recentFacts(key.id));
+        return send(res, 200, await (q ? bot.memory.recall(q, key.id, 50) : bot.memory.recent(key.id)));
       }
       case 'GET memory-size':
-        return send(res, 200, { things: store.countFacts(key.id) });
+        return send(res, 200, { things: await bot.memory.count(key.id) });
       case 'POST learn': {
         const { text, topic, private: isPrivate = false } = await readJson(req);
         if (typeof isPrivate !== 'boolean') throw new ChatError(400, 'private must be true or false.');
-        if (typeof text === 'string') return send(res, 200, learnText(text, '', key, isPrivate));
+        if (typeof text === 'string') return send(res, 200, await bot.memory.learnText(text, '', { author: key.id, isPrivate }));
         if (typeof topic !== 'string' || !topic.trim()) throw new ChatError(400, 'Give text or a topic.');
         const page = await article(topic.trim()).catch((error) => {
           console.error('Reading an article failed:', error.message);
@@ -249,16 +242,18 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
         });
         if (!page) throw new ChatError(404, 'Wikipedia has nothing on that.');
         // The title in front keeps sentences like "It is 8,849 m high" meaningful on their own.
-        return send(res, 200, { title: page.title, url: page.url, ...learnText(page.text, `${page.title}: `, key, isPrivate) });
+        return send(res, 200, { title: page.title, url: page.url, ...(await bot.memory.learnText(page.text, `${page.title}: `, { author: key.id, isPrivate })) });
       }
       case 'POST memory': {
         const { facts, private: isPrivate = false } = await readJson(req);
         if (!Array.isArray(facts)) throw new ChatError(400, 'facts must be an array of strings.');
         if (typeof isPrivate !== 'boolean') throw new ChatError(400, 'private must be true or false.');
-        return send(res, 200, store.learn(facts, { author: key.id, isPrivate }));
+        const result = store.learn(facts, { author: key.id, isPrivate });
+        bot.memory.wake();
+        return send(res, 200, result);
       }
       case 'DELETE memory/:id':
-        if (!/^\d{1,15}$/.test(id) || !store.forget(Number(id), key)) {
+        if (!(await bot.memory.forget(id, key))) {
           throw new ChatError(404, 'Memory not found, or not yours to delete.');
         }
         return send(res, 200, { deleted: true });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { MessageTooLong } from './brain.js';
+import { Memory } from './memory.js';
 import { currentMood, describeMood, react, showMood } from './feelings.js';
 import { PLAN_PROMPT, mentionsFiles, runFileSteps } from './files.js';
 import { instantFacts } from './learn.js';
@@ -110,8 +111,8 @@ export function searchWords(text) {
 }
 
 export class Bot {
-  constructor({ brain, store, files = null, search = searchWikipedia }) {
-    Object.assign(this, { brain, store, files, search });
+  constructor({ brain, store, memory = new Memory({ store }), files = null, search = searchWikipedia }) {
+    Object.assign(this, { brain, store, memory, files, search });
     this.busy = new Set();
   }
 
@@ -193,6 +194,7 @@ export class Bot {
         // What a player says stays with that player, so strangers cannot plant facts for everyone.
         if (batch.length) saved += this.store.learn(batch, { author: who, isPrivate: isPrivate || who !== key.id }).saved;
       }
+      this.memory.wake();
       return saved;
     } catch (error) {
       if (!signal?.aborted) console.error('Learning from a message failed:', error.message);
@@ -211,7 +213,7 @@ export class Bot {
     revise ??= settings.revise || settings.slow;
     const who = user === null ? key.id : `${key.id}/${user}`;
     const projects = this.store.listProjects(who);
-    const facts = this.store.recall(text, who);
+    const facts = await this.memory.recall(text, who);
     const instant = settings.slow && settings.learning && !regenerate ? this.learnInstantly(text, who) : null;
     const sources = new Map();
     const request = {
@@ -320,6 +322,7 @@ export class Bot {
       messages: [{ role: 'user', text }, { role: 'assistant', text: reply }],
       replaceLast: regenerate,
     });
+    this.memory.wake();
     const learned = (instant?.saved ?? 0) + (regenerate || !settings.learning ? 0 : await this.learnFrom(text, key, who, { signal, instant }));
     return {
       conversation_id: id,

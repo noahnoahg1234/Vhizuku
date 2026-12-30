@@ -6,6 +6,7 @@ export const config = {
   brain: env.HIZUKU_BRAIN || null,
   think: env.HIZUKU_THINK === '1',
   brainDir: env.HIZUKU_BRAIN_DIR || 'data/models',
+  meaning: env.HIZUKU_MEANING !== '0',
   files: env.HIZUKU_FILES || 'hizuku-files',
   contextSize: env.HIZUKU_CONTEXT ? Number(env.HIZUKU_CONTEXT) : null,
   host: env.HOST || '127.0.0.1',

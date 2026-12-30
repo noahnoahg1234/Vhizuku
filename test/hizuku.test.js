@@ -15,6 +15,7 @@ import { Files, mentionsFiles } from '../src/files.js';
 import { instantFacts, splitThings } from '../src/learn.js';
 import { evaluate, solveSums } from '../src/math.js';
 import { LinuxFiles } from '../src/vm.js';
+import { Memory } from '../src/memory.js';
 import { containsSecret } from '../src/secrets.js';
 import { searchWikipedia } from '../src/wikipedia.js';
 import { Store, toFtsQuery } from '../src/db.js';
@@ -561,6 +562,66 @@ test('warming up leaves nothing behind', () => {
 test('instant facts are statements only', () => {
   assert.deepEqual(instantFacts('The raid is on Friday. is it? make me a sword that is red\nim sam and i live in leeds'), ['The raid is on Friday.', 'im sam and i live in leeds']);
   for (const t of ['i am suicidal and alone', 'hello there my friend', 'const x = {a: 1}; it is', 'what is this thing']) assert.deepEqual(instantFacts(t), [], t);
+});
+
+// Places texts by topic, so "pup" and "dog" are close although they share no word.
+const TOPICS = [/dog|pup/i, /car|vehicle/i, /secretplan|scheme/i];
+const fakeEmbedder = {
+  async embed(text) {
+    const v = TOPICS.map((t) => (t.test(text) ? 1 : 0));
+    const length = Math.hypot(...v) || 1;
+    return Int8Array.from(v, (x) => Math.round((x / length) * 127));
+  },
+};
+
+test('memory finds facts by meaning, and keeps private ones private', async (t) => {
+  const s = new Store();
+  const memory = new Memory({ store: s, embedder: fakeEmbedder });
+  t.after(async () => { await memory.close(); s.close(); });
+  await memory.learnText('Rex the dog hates chicken\nThe car is red', '', { author: 'a', isPrivate: false });
+  await memory.learnText('The secretplan starts at noon', '', { author: 'a', isPrivate: true });
+  await memory.wake();
+  assert.deepEqual((await memory.recall('my pup', 'b')).map((f) => f.text), ['Rex the dog hates chicken']);
+  assert.equal((await memory.recall('scheme', 'a')).length, 1);
+  assert.equal((await memory.recall('scheme', 'b')).length, 0);
+  assert.equal((await memory.recall('unrelated words', 'a')).length, 0);
+
+  const reopened = new Memory({ store: s, embedder: fakeEmbedder });
+  const [fact] = await reopened.recall('my pup', 'b');
+  assert.equal(await reopened.forget(String(fact.id), { id: 'b', admin: 0 }), false);
+  assert.equal(await reopened.forget(String(fact.id), { id: 'a', admin: 0 }), true);
+  assert.equal((await reopened.recall('my pup', 'b')).length, 0);
+  assert.equal(s.loadVectors().length, 2);
+
+  t.mock.method(console, 'error', () => {});
+  const broken = new Memory({ store: s, embedder: { embed: async () => { throw new Error('no'); } } });
+  assert.equal((await broken.recall('red', 'b')).length, 1);
+});
+
+test('big texts are spread over workers, with the same rules', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'hizuku-shards-'));
+  const s = new Store();
+  let memory = new Memory({ store: s, directory });
+  t.after(async () => { await memory.close(); s.close(); rmSync(directory, { recursive: true }); });
+  const text = Array.from({ length: 8000 }, (_, i) => `Gizmo number ${i} sits on shelf ${i % 97}`).join('\n');
+  const first = await memory.learnText(`${text}\nmy password is hunter22`, '', { author: 'a', isPrivate: false });
+  assert.deepEqual([first.saved, first.duplicates, first.blocked, first.invalid], [8000, 0, 1, 0]);
+  assert.equal((await memory.learnText(text, '', { author: 'a', isPrivate: false })).duplicates, 8000);
+  await memory.learnText(text.replaceAll('Gizmo', 'Hushhush'), '', { author: 'a', isPrivate: true });
+  assert.equal(await memory.count('a'), 16000);
+  assert.equal(await memory.count('b'), 8000);
+  assert.equal((await memory.recall('hushhush 4321', 'b')).filter((f) => /Hushhush/.test(f.text)).length, 0);
+  const [hit] = await memory.recall('gizmo 4321', 'b', 1);
+  assert.equal(hit.text, 'Gizmo number 4321 sits on shelf 53');
+  assert.equal((await memory.recent('b', 5)).length, 5);
+  assert.equal(await memory.forget(hit.id, { id: 'b', admin: 0 }), false);
+  assert.equal(await memory.forget('s9-1', { id: 'a', admin: 0 }), false);
+
+  await memory.close();
+  memory = new Memory({ store: s, directory });
+  assert.equal(await memory.count('b'), 8000);
+  assert.equal(await memory.forget(hit.id, { id: 'a', admin: 0 }), true);
+  assert.notEqual((await memory.recall('gizmo 4321', 'b', 1))[0].text, hit.text);
 });
 
 test('page scripts have no syntax errors', () => {
