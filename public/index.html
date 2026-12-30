@@ -23,7 +23,7 @@
   #app { flex: 1; display: flex; min-width: 0; }
   aside { width: 260px; flex: none; background: var(--panel); border-right: 1px solid var(--line); padding: 16px; display: flex; flex-direction: column; gap: 10px; }
   aside h1 { font-size: 22px; }
-  #list { flex: 1; overflow-y: auto; display: grid; align-content: start; gap: 2px; }
+  #list { flex: 1; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 2px; }
   .item { display: flex; align-items: center; }
   .item > button { border: 0; padding: 7px 8px; }
   .item > button:first-child { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
