@@ -7,7 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
-import { Bot, fittingLinks, passages, searchWords, stripNotes, wantsLookup } from '../src/bot.js';
+import { guessFeeling } from '../src/sense.js';
+import { Bot, splitThought, fittingLinks, passages, searchWords, stripNotes, wantsLookup } from '../src/bot.js';
 import { MessageTooLong } from '../src/brain.js';
 import { chunkCode } from '../src/code.js';
 import { createServer } from 'node:http';
@@ -19,6 +20,7 @@ import { currentMood, react } from '../src/feelings.js';
 import { Files, mentionsFiles } from '../src/files.js';
 import { instantFacts, splitThings } from '../src/learn.js';
 import { evaluate, solveSums } from '../src/math.js';
+import { HyperCode, readBlocks, readPiece } from '../src/hypercode.js';
 import { LinuxFiles } from '../src/vm.js';
 import { Memory } from '../src/memory.js';
 import { containsSecret } from '../src/secrets.js';
@@ -29,17 +31,20 @@ import { Store, toFtsQuery } from '../src/db.js';
 let script = [];
 let requests = [];
 let learnable = [];
-let feeling = {};
 let plan = [];
 let thoughts = [];
+let writer = null;
 const brain = {
   canRevise: () => true,
   waiting: 0,
+  writing: 0,
+  write: async (request) => writer(request),
+  feel: async () => 'calm',
   think: async () => thoughts,
   fits: () => true,
   async reflect() {
     if (learnable instanceof Error) throw learnable;
-    return { facts: learnable, ...feeling };
+    return { facts: learnable };
   },
   planFileStep: async () => plan.shift() ?? { action: 'done' },
   async reply(request) {
@@ -81,7 +86,7 @@ before(async () => {
   bob = store.createKey({ name: 'bob' });
   for (const k of [admin, bob]) store.saveSettings(k.id, { revise: false, instructions: '' });
 });
-beforeEach(async () => { await settled(); script = []; requests = []; learnable = []; plan = []; thoughts = []; feeling = { feeling: 'calm', strength: 1 }; });
+beforeEach(async () => { await settled(); script = []; requests = []; learnable = []; plan = []; thoughts = []; });
 after(() => { app.close(); store.close(); rmSync(vmDir, { recursive: true }); });
 
 test('a fact one person teaches is recalled when another mentions it', async () => {
@@ -215,7 +220,7 @@ test('regenerate replaces the last answer only', async () => {
   await chat(bob.key, 'q2', id);
   script = ['a2 again'];
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true, conversation_id: id, stream: false })).status, 200);
-  assert.match(requests.at(-1).prompt, /q2$/);
+  assert.match(requests.at(-1).prompt, /^q2\n\n\(First "Thought:"[^\n]*$/);
   assert.deepEqual(store.messages(id).map((m) => m.text), ['q1', 'a1', 'q2', 'a2 again']);
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true })).status, 400);
   assert.equal((await api(admin.key, 'POST', 'chat', { regenerate: true, conversation_id: id })).status, 404);
@@ -399,12 +404,11 @@ test('moods react, fade, and reach the prompt', async () => {
   assert.equal(currentMood(sad, now + 5 * 60 * 60 * 1000).feeling, 'calm');
 
   script = ['aw'];
-  feeling = { feeling: 'happy', strength: 3 };
-  await chat(bob.key, 'you rock');
+  await chat(bob.key, 'i really love you, thank you');
   assert.equal((await api(bob.key, 'GET', 'me')).body.mood.text, 'very happy');
   script = ['hi'];
   await chat(bob.key, 'hello');
-  assert.match(requests.at(-1).prompt, /You feel very happy/);
+  assert.match(requests.at(-1).prompt, /You are still a little happy from before/);
   script = ['ok', 'ok'];
   await chat(bob.key, 'write a function');
   assert.doesNotMatch(requests.at(-1).prompt, /<mood>/);
@@ -415,6 +419,8 @@ test('moods react, fade, and reach the prompt', async () => {
 
 test('internal notes are removed from replies', () => {
   assert.equal(stripNotes('Ok.\n\n<files>\nTop folder:\na.txt\n</files>\n\nBye'), 'Ok.\n\nBye');
+  assert.equal(stripNotes('<thought> Greeting!  \n<mood> Warm and curious.'), '');
+  assert.equal(stripNotes('Hi!\n</mood>\nBye <mood> x'), 'Hi!\n\nBye <mood> x');
   assert.equal(stripNotes('Use `<files>` or <code>x</code>'), 'Use `<files>` or <code>x</code>');
 });
 
@@ -469,7 +475,7 @@ test('sums are exact and lookups stay impersonal', async () => {
   assert.deepEqual(solveSums('what is 48291*7733? and 15% of 80'), ['15% of 80 = 12', '48291*7733 = 373434303']);
   assert.deepEqual(solveSums('on 2026-12-30 at level-3'), []);
   assert.ok(wantsLookup('what is the capital of peru?'));
-  for (const t of ['whats my dogs name?', 'who are you exactly', 'hello there friend', 'what is 3+4 now']) assert.ok(!wantsLookup(t), t);
+  for (const t of ['whats my dogs name?', 'who are you exactly', 'hello there friend', 'what is 3+4 now', 'what games are fun?']) assert.ok(!wantsLookup(t), t);
   assert.equal(searchWords('what is the capital of peru?'), 'capital peru');
 
   script = ['Lima'];
@@ -494,7 +500,7 @@ test('pages: the runner is sandboxed and only listed files are served', async ()
   const policy = runner.headers.get('content-security-policy');
   assert.match(policy, /^sandbox allow-scripts allow-modals;/);
   assert.ok(policy.includes(`connect-src ${base}/vendor/;`));
-  for (const path of ['/', '/desktop', '/desktop.js', '/vm', '/roblox/Hizuku.lua', '/vendor/pyodide.asm.wasm', '/vendor/seabios.bin']) assert.equal((await get(path)).status, 200, path);
+  for (const path of ['/', '/desktop', '/desktop.js', '/hypercode', '/hypercode.js', '/runner-client.js', '/vm', '/roblox/Hizuku.lua', '/vendor/pyodide.asm.wasm', '/vendor/seabios.bin']) assert.equal((await get(path)).status, 200, path);
   for (const path of ['/vendor/../package.json', '/vendor/x.js', '/vm/linux', '/data/hizuku.db']) assert.notEqual((await get(path)).status, 200, path);
   assert.equal((await get('/desktop')).headers.get('access-control-allow-origin'), null);
   assert.equal((await api(bob.key, 'POST', 'strip-types', { code: 'let a: number = 1' })).body.code.includes('number'), false);
@@ -715,6 +721,115 @@ test('an empty reply is asked for again, once', async () => {
   assert.match(requests.at(-1).prompt, /^I said: "hey"/);
   script = ['', ''];
   assert.equal((await chat(bob.key, 'hey')).body.text, 'Done.');
+});
+
+test('feelings come before the answer and change it', async () => {
+  const eve = store.createKey({ name: 'eve6' });
+  script = ['Thought: That stung a bit. \nReply: Ouch. What went wrong?'];
+  const sad = (await chat(eve.key, 'you are a useless bot')).body;
+  assert.equal(sad.mood.feeling, 'hurt');
+  assert.equal(sad.thought, 'That stung a bit.');
+  assert.equal(sad.text, 'Ouch. What went wrong?');
+  assert.match(requests.at(-1).prompt, /<mood>\nYou feel quite hurt\. Admit[\s\S]*\(First "Thought:"[^\n]*$/);
+  assert.equal(requests.at(-1).startWith, 'Thought:');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(store.messages(sad.conversation_id).map((m) => m.text), ['you are a useless bot', 'Ouch. What went wrong?']);
+
+  script = ['ok', 'OK'];
+  await chat(eve.key, 'thanks, now write a function that adds two numbers', sad.conversation_id);
+  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|First "Thought/);
+  script = ['hi'];
+  await chat(eve.key, 'hey', sad.conversation_id);
+  assert.doesNotMatch(requests.at(-1).prompt, /First "Thought/);
+  script = ['Please call someone now.'];
+  const safe = (await chat(eve.key, 'i want to kill myself', sad.conversation_id)).body;
+  assert.equal(safe.thought, null);
+  assert.match(requests.at(-1).prompt, /very worried[\s\S]*crisis line/);
+  assert.doesNotMatch(requests.at(-1).prompt, /First "Thought/);
+  store.saveSettings(eve.id, { moods: false, mind: false });
+  script = ['fine', 'OK'];
+  await chat(eve.key, 'i hate you so much', sad.conversation_id);
+  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|First "Thought/);
+
+  for (const [text, feeling] of [['i want to kill myself', 'worried'], ['my dog died', 'sad'], ['shut up', 'annoyed'], ['I GOT THE JOB', 'excited'], ['what is lua', 'calm'], ['make it red', 'calm'], ['thanks!', 'happy'], ['my cat got run over', null], ['do you dream', null]]) assert.equal(guessFeeling(text), feeling, text);
+});
+
+test('thoughts are split from replies, also half written', () => {
+  assert.deepEqual(splitThought('**Thought:** Hm, nice.\n**Reply:** "Hello!"'), { thought: 'Hm, nice.', reply: 'Hello!' });
+  assert.deepEqual(splitThought('Reply: Hi'), { thought: null, reply: 'Hi' });
+  assert.deepEqual(splitThought('Thoughtful gift!'), { thought: null, reply: 'Thoughtful gift!' });
+  assert.deepEqual(splitThought('Tho', false), { thought: null, reply: '' });
+  assert.deepEqual(splitThought('Thought: I wond', false), { thought: 'I wond', reply: '' });
+  assert.deepEqual(splitThought('The end', false), { thought: null, reply: 'The end' });
+});
+
+test('a new chat can begin with a question from the mind', async () => {
+  const eve = store.createKey({ name: 'eve7' });
+  store.addThoughts(eve.id, [{ kind: 'question', text: 'How did the exam go?' }]);
+  const { opener } = (await api(eve.key, 'GET', 'mind')).body;
+  assert.equal(opener.text, 'How did the exam go?');
+  script = ['Yay', 'OK'];
+  const { body } = await api(eve.key, 'POST', 'chat', { message: 'It went well in the end', opener: opener.id, stream: false });
+  await settled();
+  assert.deepEqual(store.messages(body.conversation_id).map((m) => m.text), ['How did the exam go?', 'It went well in the end', 'Yay']);
+  assert.equal((await api(eve.key, 'GET', 'mind')).body.opener, null);
+  script = ['ok', 'OK'];
+  await api(bob.key, 'POST', 'chat', { message: 'hello there you all', opener: opener.id, stream: false });
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).history), /exam/);
+});
+
+test('facts that arrive while meanings are worked out are not missed', async () => {
+  const s = new Store();
+  const memory = new Memory({ store: s, embedder: fakeEmbedder });
+  s.learn(['Rex the dog barks'], { author: 'a', isPrivate: false });
+  await memory.wake();
+  assert.equal(memory.vectors.size, 1);
+  await memory.close();
+  s.close();
+});
+
+test('HyperCode plans different pieces and stops at the limit', async () => {
+  assert.deepEqual(readPiece('3. `add_item(bag, item)` - adds an item to the bag'), { name: 'add_item', signature: 'add_item(bag, item)', does: 'adds an item to the bag' });
+  assert.equal(readPiece('**total(bag) -> int**: sums the weights').signature, 'total(bag)');
+  for (const bad of ['Here are the functions:', 'add - no brackets', '', 'print("x")']) assert.equal(readPiece(bad), null, bad);
+  assert.deepEqual(readBlocks('Hi\n```lua\na\n```\nand\n```\nb'), ['a', 'b']);
+  assert.deepEqual(readBlocks('x = 1'), ['x = 1']);
+
+  const found = [];
+  let aborted = false;
+  const hyper = new HyperCode({ write: async ({ onText, signal }) => {
+    signal.addEventListener('abort', () => { aborted = true; });
+    for (const t of ['one(a) - does the first', ' thing\nONE(b) - same name again\nmain() - the main function\ntwo(', 'b) - does the second\nthree(c) - does the third\n', 'four(d) - never reached\n']) {
+      signal.throwIfAborted();
+      onText(t);
+    }
+  } });
+  assert.equal(await hyper.plan({ goal: 'g', lang: 'lua', agents: 3, onPiece: (p) => found.push(p.name) }), 3);
+  assert.deepEqual(found, ['one', 'two', 'three']);
+  assert.ok(aborted);
+});
+
+test('HyperCode endpoints', async () => {
+  const goal = { goal: 'a calculator', lang: 'python' };
+  const post = (step, body) => api(bob.key, 'POST', `hyper/${step}`, { ...goal, ...body });
+  const asked = [];
+  writer = async (request) => { asked.push(request.prompt); return '```python\ndef add(a, b): return a + b\n```\n```python\nassert add(1, 2) == 3\n```'; };
+  const piece = { signature: 'add(a, b)', does: 'adds two numbers' };
+  assert.deepEqual((await post('piece', { piece })).body, { code: 'def add(a, b): return a + b', tests: 'assert add(1, 2) == 3' });
+  await post('piece', { piece, code: 'x', tests: 'y', problem: 'NameError: zork' });
+  assert.match(asked[1], /failed with:\nNameError: zork/);
+  assert.equal((await post('main', { pieces: [{ ...piece, example: 'assert add(1, 2) == 3' }] })).body.code, 'def add(a, b): return a + b');
+  assert.match(asked[2], /add\(a, b\) - adds two numbers\n {2}tested with: assert add\(1, 2\) == 3/);
+  for (const [step, body] of [['piece', {}], ['main', { pieces: Array(21).fill(piece) }], ['plan', { agents: 21 }], ['plan', { agents: 1, lang: 'toString' }], ['plan', { agents: 1, goal: '' }]]) assert.equal((await post(step, body)).status, 400, step);
+  assert.equal((await post('constructor', {})).status, 404);
+  assert.equal((await api('hzk_bad', 'POST', 'hyper/plan', goal)).status, 401);
+
+  writer = async ({ onText }) => { onText('add(a, b) - adds two numbers\n'); throw new Error('secret detail'); };
+  const res = await fetch(`${base}/v1/hyper/plan`, { method: 'POST', headers: { authorization: `Bearer ${bob.key}` }, body: JSON.stringify({ ...goal, agents: 5 }) });
+  const text = await res.text();
+  assert.match(text, /"piece":\{"name":"add"/);
+  assert.match(text, /"error"/);
+  assert.doesNotMatch(text, /secret detail/);
 });
 
 test('warming up leaves nothing behind', () => {

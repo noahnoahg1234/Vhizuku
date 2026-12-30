@@ -89,6 +89,7 @@
     <button class="main" id="new">New chat</button>
     <div class="nav"><button id="memory">Memory</button><button id="code">Code</button><button id="settings">Settings</button></div>
     <div class="nav"><button id="desktop">Desktop</button><button id="keys" hidden>API keys</button></div>
+    <button id="hyper">HyperCode</button>
     <div class="nav"><button id="mind">Mind</button><button id="browser">Browser</button></div>
     <input id="find" type="search" placeholder="Search chats" aria-label="Search chats">
     <div id="list"></div>
@@ -264,8 +265,17 @@ async function refresh() {
   }));
 }
 
+let opener = null;    // what the AI wants to ask first in a new chat
+
 function newChat() {
-  navigate();
+  const mine = navigate();
+  opener = null;
+  get('mind').then((m) => {
+    if (mine !== view || current || running || !m.opener) return;
+    opener = m.opener;
+    $('view').replaceChildren();
+    addMessage('assistant', opener.text);
+  }).catch(() => {});
   current = null;
   $('chat').hidden = false;
   $('view').append(el('p', { className: 'dim', textContent: 'Tell Hizuku something and it will remember it for good. Shared facts can come up in anyone\'s chat; personal ones stay with you.' }));
@@ -586,9 +596,9 @@ async function openSettings() {
     const creativity = el('input', { type: 'range', min: 0, max: 1.5, step: 0.1, value: s.creativity, id: 'creativity' });
     const toggles = Object.entries({
       revise: 'Always revise: check every answer and rewrite it if needed',
-      moods: 'Moods: let feelings color how it talks',
+      moods: 'Feelings: react to what you say and show it',
       browsing: 'Browser: open web addresses you mention',
-      mind: 'Mind: think over what you tell it when nobody is talking',
+      mind: 'Mind: have a thought before each reply, and think things over when nobody is talking (slower)',
       lookups: 'Look things up: check Wikipedia for general questions',
       learning: 'Learn from chats: save facts from what you say',
     }).map(([key, text]) => [key, el('input', { type: 'checkbox', checked: s[key] }), text]);
@@ -655,7 +665,10 @@ async function openSettings() {
 async function ask(text) {
   const mine = view;
   const abort = running = new AbortController();
-  if (!current) $('view').replaceChildren();
+  if (!current) {
+    $('view').replaceChildren();
+    if (opener) addMessage('assistant', opener.text);
+  }
   document.querySelector('.actions')?.remove();
   if (text !== null) addMessage('user', text);
   else document.querySelectorAll('.change').forEach((c) => c.remove());
@@ -666,7 +679,7 @@ async function ask(text) {
   toBottom();
   let reply = '', answered = false;
   try {
-    const res = await api('chat', { method: 'POST', body: text === null ? { regenerate: true, conversation_id: current } : { message: text, conversation_id: current ?? undefined }, signal: abort.signal });
+    const res = await api('chat', { method: 'POST', body: text === null ? { regenerate: true, conversation_id: current } : { message: text, conversation_id: current ?? undefined, opener: current ? undefined : opener?.id }, signal: abort.signal });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '', finished = false, describe;
     for (;;) {
@@ -681,6 +694,7 @@ async function ask(text) {
         if (event.type === 'status') status.textContent = { queue: 'Waiting for another chat to finish...', search_wikipedia: 'Looking it up on Wikipedia...', browse: 'Reading the page...', think: 'Thinking it through...', files: 'Working with your files...', revise: 'Revising...' }[event.tool] ?? 'Working...';
         if (event.tool === 'revise') box.classList.add('stale');
         if (event.type === 'reset') { reply = ''; box.classList.remove('stale'); }
+        if (event.type === 'thought') status.textContent = '💭 ' + event.text;
         if (event.type === 'text') {
           const s = $('scroll'), pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
           status.textContent = '';
@@ -691,6 +705,7 @@ async function ask(text) {
           finished = answered = true;
           box.classList.remove('stale');
           render(box, event.text);
+          if (event.thought) box.prepend(el('div', { className: 'dim', textContent: '💭 ' + event.thought }));
           if (mine === view) current = event.conversation_id;
           const links = event.sources.filter((s) => /^https?:\/\//.test(s.url));
           if (links.length) box.append(el('div', { className: 'dim' }, 'Sources: ', ...links.flatMap((s, i) =>
@@ -738,6 +753,7 @@ $('code').onclick = openCode;
 $('settings').onclick = openSettings;
 $('keys').onclick = openKeys;
 $('mind').onclick = openMind;
+$('hyper').onclick = () => open('/hypercode', '_blank');
 $('browser').onclick = () => openBrowser();
 $('slow').onchange = async (e) => {
   try { await api('settings', { method: 'PUT', body: { slow: e.target.checked } }); } catch (error) { e.target.checked = !e.target.checked; showError(error); }

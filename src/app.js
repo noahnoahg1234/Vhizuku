@@ -6,6 +6,7 @@ import { ChatError, publicChange } from './bot.js';
 import { BRAINS } from './brains.js';
 import { showMood } from './feelings.js';
 import { FileError, Files } from './files.js';
+import { HyperCode, LANGUAGES, MAX_AGENTS } from './hypercode.js';
 import { Jobs } from './jobs.js';
 import { badSetting } from './settings.js';
 import { PageError } from './browser.js';
@@ -24,11 +25,14 @@ const vendor = (path) => local(`node_modules/${path}`);
 const PAGES = {
   '/': ['public/index.html', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'"],
   '/desktop': ['public/desktop.html', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src blob:; frame-src 'self' https: http:; base-uri 'none'; frame-ancestors 'none'"],
+  '/hypercode': ['public/hypercode.html', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'"],
   '/runner': ['public/runner.html', "sandbox allow-scripts allow-modals; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: ORIGIN/vendor/; worker-src blob:; child-src blob:; connect-src ORIGIN/vendor/; img-src data: blob: https:; media-src data: blob: https:; base-uri 'none'; frame-ancestors 'self'"],
   '/vm': ['public/vm.html', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; connect-src 'self' blob:; worker-src blob:; base-uri 'none'; frame-ancestors 'self'"],
 };
 const ASSETS = {
   '/desktop.js': [local('public/desktop.js'), JS],
+  '/hypercode.js': [local('public/hypercode.js'), JS],
+  '/runner-client.js': [local('public/runner-client.js'), JS],
   '/roblox/Hizuku.lua': [local('roblox/Hizuku.lua'), 'text/plain; charset=utf-8'],
   '/vendor/pyodide.mjs': [vendor('pyodide/pyodide.mjs'), JS],
   '/vendor/pyodide.asm.mjs': [vendor('pyodide/pyodide.asm.mjs'), JS],
@@ -78,8 +82,9 @@ function describeError(error) {
  */
 export function createApp({ store, bot, onFolder = () => {}, customBrain = null, linux = null, article = readArticle }) {
   const jobs = new Jobs();
+  const hyper = new HyperCode(bot.brain);
 
-  function chatRequest({ message, conversation_id: conversationId, regenerate = false, revise, user = null }, key) {
+  function chatRequest({ message, conversation_id: conversationId, opener = null, regenerate = false, revise, user = null }, key) {
     if (typeof regenerate !== 'boolean') throw new ChatError(400, 'regenerate must be true or false.');
     if (revise !== undefined && typeof revise !== 'boolean') throw new ChatError(400, 'revise must be true or false.');
     if (regenerate) {
@@ -94,7 +99,8 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
     if (user !== null && (typeof user !== 'string' || !/^[\w.@-]{1,64}$/.test(user))) {
       throw new ChatError(400, 'user must be 1 to 64 letters, digits or . _ @ -');
     }
-    return { key, user, conversationId, text: message, regenerate, revise };
+    if (opener !== null && !Number.isSafeInteger(opener)) throw new ChatError(400, 'opener must be the id of a thought.');
+    return { key, user, conversationId, opener, text: message, regenerate, revise };
   }
 
   async function chat(req, res, key) {
@@ -125,6 +131,50 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
       write({ type: 'error', error: describeError(error).message });
     }
     res.end();
+  }
+
+  /** HyperCode's three steps: plan the pieces, write or mend one, and write the main part. */
+  async function hyperCode(req, res, step) {
+    const body = await readJson(req);
+    const { goal, lang } = body;
+    const isText = (v, max) => v == null || (typeof v === 'string' && v.length <= max);
+    const isPiece = (p) => typeof p?.signature === 'string' && p.signature.length <= 200 && typeof p.does === 'string' && p.does.length <= 300 && isText(p.example, 300);
+    if (typeof goal !== 'string' || !goal.trim() || goal.length > 1500) throw new ChatError(400, 'goal must be 1 to 1500 characters.');
+    if (!Object.hasOwn(LANGUAGES, lang)) throw new ChatError(400, `lang must be one of ${Object.keys(LANGUAGES).join(', ')}.`);
+    if (![body.code, body.tests, body.problem].every((v) => isText(v, 20_000))) throw new ChatError(400, 'code, tests and problem must be text.');
+    const abort = new AbortController();
+    res.on('close', () => abort.abort());
+    const { signal } = abort;
+
+    if (step === 'plan') {
+      const { agents } = body;
+      if (!Number.isInteger(agents) || agents < 1 || agents > MAX_AGENTS) throw new ChatError(400, `agents must be 1 to ${MAX_AGENTS}.`);
+      const write = (event) => {
+        if (res.destroyed) return;
+        if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      };
+      try {
+        write({ done: await hyper.plan({ goal, lang, agents, signal, onPiece: (piece) => write({ piece }) }) });
+      } catch (error) {
+        if (signal.aborted) return;
+        if (!res.headersSent) throw error;
+        write({ error: describeError(error).message });
+      }
+      res.end();
+      return;
+    }
+    const work = { ...body, signal };
+    if (step === 'piece') {
+      if (!isPiece(body.piece)) throw new ChatError(400, 'piece needs signature and does.');
+    } else if (!Array.isArray(body.pieces) || body.pieces.length > MAX_AGENTS || !body.pieces.every(isPiece)) {
+      throw new ChatError(400, `pieces must be up to ${MAX_AGENTS} of {signature, does}.`);
+    }
+    try {
+      send(res, 200, await hyper[step](work));
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
   }
 
   async function route(req, res) {
@@ -189,6 +239,9 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
           throw new ChatError(400, `TypeScript error: ${error.message}`);
         }
       }
+      case 'POST hyper/:id':
+        if (!['plan', 'piece', 'main'].includes(id)) throw new ChatError(404, 'Not found.');
+        return hyperCode(req, res, id);
       case 'POST linux':
         if (!linux) throw new ChatError(404, 'Not found.');
         try {
@@ -237,7 +290,7 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
         return send(res, 200, await (q ? bot.memory.recall(q, key.id, 50) : bot.memory.recent(key.id)));
       }
       case 'GET mind':
-        return send(res, 200, { mood: showMood(store.mood(key.id)), thoughts: store.thoughts(key.id) });
+        return send(res, 200, { mood: showMood(store.mood(key.id)), thoughts: store.thoughts(key.id), opener: store.settings(key.id).mind ? bot.mind.opener(key.id) : null });
       case 'POST mind':
         return send(res, 200, { added: await bot.mind.think(key.id), thoughts: store.thoughts(key.id) });
       case 'DELETE mind/:id':

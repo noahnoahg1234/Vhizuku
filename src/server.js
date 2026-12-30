@@ -26,7 +26,7 @@ if (!store.hasAdmin()) {
 
 const dataDir = dirname(resolve(config.db));
 
-const memory = new Memory({ store, directory: join(dataDir, 'memory'), isBusy: () => brain.waiting > 0 });
+const memory = new Memory({ store, directory: join(dataDir, 'memory'), isBusy: () => brain.waiting > 0, takeTurn: (job) => brain.enqueue(job) });
 if (config.meaning) {
   Embedder.load(brain.llama, config.brainDir).then(
     (embedder) => {
@@ -62,5 +62,5 @@ createApp({
 }).listen(config.port, config.host, () => {
   console.log(`Hizuku is running at http://${config.host}:${config.port}`);
   // With the default settings, the first message then only has to read what is new.
-  brain.preload(applySettings(SYSTEM_PROMPT, DEFAULTS)).then(() => brain.reflect('hello there')).catch((error) => console.error('Warming up failed:', error.message));
+  bot.preload(applySettings(SYSTEM_PROMPT, DEFAULTS));
 });
