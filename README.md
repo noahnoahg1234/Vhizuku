@@ -24,6 +24,7 @@ The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your 
 - **Always revise:** Hizuku checks and rewrites every answer before finishing. It takes about twice as long. Turn it off in Settings. Very long answers are not revised, because they would not fit in its memory twice.
 - **Moods:** Hizuku reacts to what you say with a feeling that colors how it talks and fades over a few hours. Each person gets their own. The feelings are simulated, and it says so if sincerely asked.
 - **Files:** Hizuku can list, search and read text files in one folder (`hizuku-files` until you pick another in Settings), and create, change, move or delete them. Every change is shown first and waits for you to press Approve. Replaced and deleted files are kept in `data/trash`. Only admin keys can use files. Hidden files, secrets and anything outside the folder are off limits.
+- **Slow mode:** the switch above the message box. Hizuku writes working notes, answers from them, then revises, so answers take about twice as long. In a five problem test it scored the same as normal mode. What you say is learned straight away, usually in under a tenth of a millisecond, without waiting for the model. Those facts are private to you, and only plain statements are kept.
 - **Settings:** name, personality, answer length and creativity, and switches for always revise, moods, lookups and learning. Each key has its own, so sign in with a game's key to set up the AI in that game.
 - **Chat tools:** try again, rename, search, export and copy.
 - **Desktop:** a small PC and phone in the browser with 21 apps, including a web browser, code runner, terminal, files, paint, camera, maps and games. See below.
@@ -79,7 +80,7 @@ Send `Authorization: Bearer hzk_...` with every request.
 | `GET`, `PUT /v1/files` `{folder}` | The folder Hizuku can use, or `null` to turn files off (admin only) |
 | `GET /v1/changes?conversation_id=`, `POST /v1/changes/:id` `{approve}` | File changes waiting for a decision (admin only) |
 | `POST /v1/learn` `{text}` or `{topic}`, with `private?` | Learn a whole text, or a Wikipedia article |
-| `GET`, `PUT /v1/settings` `{name?, instructions?, length?, creativity?, revise?, moods?, lookups?, learning?}` | Your settings. `PUT` changes only what you send |
+| `GET`, `PUT /v1/settings` `{name?, instructions?, length?, creativity?, slow?, revise?, moods?, lookups?, learning?}` | Your settings. `PUT` changes only what you send |
 | `GET /v1/memory?q=` | Search memory, or list the latest facts |
 | `POST /v1/memory` `{facts: [...], private?}` | Teach facts in bulk (20 MB per request) |
 | `DELETE /v1/memory/:id` | Forget a fact you taught (admins: any shared fact) |

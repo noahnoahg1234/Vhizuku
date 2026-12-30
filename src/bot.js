@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { MessageTooLong } from './brain.js';
 import { currentMood, describeMood, react, showMood } from './feelings.js';
 import { PLAN_PROMPT, mentionsFiles, runFileSteps } from './files.js';
+import { instantFacts } from './learn.js';
 import { applySettings } from './settings.js';
 import { solveSums } from './math.js';
 import { searchWikipedia } from './wikipedia.js';
@@ -45,6 +46,16 @@ Coding
 Everything else
 - Do not help anyone seriously harm themselves or others. If someone seems to be at risk, respond with care and point them to real help.
 - For medical, legal and financial questions, be useful, and say when a professional is needed.`;
+
+const MAX_NOTES = 600;
+
+const THINK_PROMPT = `Do not answer yet. First write private working notes for the message above, in at most 200 words of short plain lines:
+1. What exactly is being asked, and is there trick wording?
+2. The facts given. For anything physical, say where each object is after every single step, and whether gravity or being open or closed changes that.
+3. Work it out step by step.
+4. Try to prove your result wrong. Fix it if you can.`;
+
+const ANSWER_PROMPT = 'Now write the final answer to my message for me to read. Use your notes, but do not mention them.';
 
 const REVISE_PROMPT = `Check your last answer before the user sees it. Look for wrong facts, bugs in code, missed parts of the question, and anything unclear or padded. Then write the final answer to my previous message.
 Output only that final answer. Do not mention this check, a draft or any changes. If the answer was already right, repeat it as it was.`;
@@ -151,15 +162,33 @@ export class Bot {
     return state;
   }
 
+  /** Practices learning on a throwaway database, so the first real message is as quick as the rest. */
+  warmUp() {
+    const real = this.store;
+    this.store = new real.constructor();
+    for (let i = 0; i < 300; i++) this.learnInstantly(`The practice item number ${i} is here.`, 'warm-up');
+    this.store.close();
+    this.store = real;
+  }
+
+  /** Saves plain statements at once, without the model. Nobody has judged them, so they stay private to the user. */
+  learnInstantly(text, who) {
+    const start = performance.now();
+    const facts = instantFacts(text);
+    const { saved } = facts.length ? this.store.learn(facts, { author: who, isPrivate: true }) : { saved: 0 };
+    return { saved, ms: performance.now() - start };
+  }
+
   /** Saves the facts in a message and lets it affect Hizuku's mood. The answer is already stored, so a failure here must not lose it. */
-  async learnFrom(text, key, who, { signal }) {
+  async learnFrom(text, key, who, { signal, instant }) {
     if (text.trim().split(/\s+/).length < 2) return 0;
     try {
       const result = await this.brain.reflect(text, { signal });
       if (!result) return 0;
       this.store.saveMood(key.id, react(this.store.mood(key.id), result));
       let saved = 0;
-      for (const isPrivate of [true, false]) {
+      // In slow mode the user's own words were already saved, so only facts to share are added.
+      for (const isPrivate of instant?.saved ? [false] : [true, false]) {
         const batch = result.facts.filter((f) => f.personal === isPrivate).map((f) => f.fact);
         // What a player says stays with that player, so strangers cannot plant facts for everyone.
         if (batch.length) saved += this.store.learn(batch, { author: who, isPrivate: isPrivate || who !== key.id }).saved;
@@ -179,10 +208,11 @@ export class Bot {
       history = history.slice(0, -2);
     }
     const settings = this.store.settings(key.id);
-    revise ??= settings.revise;
+    revise ??= settings.revise || settings.slow;
     const who = user === null ? key.id : `${key.id}/${user}`;
     const projects = this.store.listProjects(who);
     const facts = this.store.recall(text, who);
+    const instant = settings.slow && settings.learning && !regenerate ? this.learnInstantly(text, who) : null;
     const sources = new Map();
     const request = {
       system: applySettings(SYSTEM_PROMPT, settings),
@@ -232,10 +262,19 @@ export class Bot {
     while (files.length > 500 && !this.brain.fits(build(files))) files = `${files.slice(0, files.length / 2)}\n[cut short]`;
     const prompt = build(files);
 
+    // Slow mode works the problem out in notes first, then answers from them.
+    let notes = null;
+    if (settings.slow) {
+      onEvent({ type: 'status', tool: 'think' });
+      const asked = `${prompt}\n\n${THINK_PROMPT}`;
+      if (this.brain.fits(asked)) notes = await this.brain.reply({ ...request, history, prompt: asked, quick: true, maxTokens: MAX_NOTES });
+      if (!notes?.text.trim() || !this.brain.canRevise(notes.text)) notes = null;
+    }
+
     let answer = await this.brain.reply({
       ...request,
-      history,
-      prompt,
+      history: notes ? [...history, { role: 'user', text: prompt }, { role: 'assistant', text: notes.text }] : history,
+      prompt: notes ? ANSWER_PROMPT : prompt,
       onText: (delta) => onEvent({ type: 'text', text: delta }),
     });
 
@@ -281,12 +320,13 @@ export class Bot {
       messages: [{ role: 'user', text }, { role: 'assistant', text: reply }],
       replaceLast: regenerate,
     });
-    const learned = regenerate || !settings.learning ? 0 : await this.learnFrom(text, key, who, request);
+    const learned = (instant?.saved ?? 0) + (regenerate || !settings.learning ? 0 : await this.learnFrom(text, key, who, { signal, instant }));
     return {
       conversation_id: id,
       text: reply,
       revised,
       learned,
+      learned_ms: instant?.ms ?? null,
       mood: showMood(this.store.mood(key.id)),
       changes: changes.map(publicChange),
       sources: [...sources].map(([url, title]) => ({ url, title })),

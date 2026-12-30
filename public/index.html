@@ -56,6 +56,8 @@
   a { color: var(--accent); }
   select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
   input[type=range] { padding: 0; accent-color: var(--accent); }
+  #slowRow { padding: 0 20px 8px; }
+  #slowRow:has(+ [hidden]) { display: none; }
   form.chat { display: flex; gap: 10px; align-items: flex-end; padding: 0 20px 20px; }
   form.chat textarea { resize: none; max-height: 200px; }
   .fact { display: flex; gap: 12px; justify-content: space-between; align-items: start; border-bottom: 1px solid var(--line); padding: 10px 0; }
@@ -95,6 +97,7 @@
   <main>
     <button id="menu" aria-controls="side">Chats</button>
     <div id="scroll"><div class="col" id="view"></div></div>
+    <label class="check col dim" id="slowRow"><input type="checkbox" id="slow"> Slow mode: takes its time on answers, learns what you say in under a millisecond</label>
     <form class="chat col" id="chat">
       <textarea id="input" rows="1" placeholder="Ask anything, or teach Hizuku something" aria-label="Message"></textarea>
       <button class="main" id="send">Send</button>
@@ -245,6 +248,7 @@ async function refresh() {
   showMood(me.mood);
   isAdmin = me.admin;
   $('keys').hidden = !isAdmin;
+  $('slow').checked = me.slow;
   $('list').replaceChildren(...chats.map((c) => {
     const open = el('button', { textContent: c.title, title: c.title, onclick: () => openChat(c.id) });
     const del = el('button', { textContent: '×', ariaLabel: 'Delete ' + c.title, onclick: async () => {
@@ -323,7 +327,7 @@ function openMemory() {
   const report = async (t, from) => {
     const read = t.saved + t.duplicates;
     note.textContent = 'Learned ' + t.saved.toLocaleString() + ' things from ' + from + ' in ' + Math.max(1, Math.round(t.ms)).toLocaleString() + ' ms: '
-      + (read / t.ms).toFixed(1) + ' per millisecond.'
+      + (read / t.ms).toFixed(1) + ' per millisecond' + (read ? ', ' + (t.ms / read).toFixed(4) + ' ms each.' : '.')
       + (t.duplicates ? ' Already knew ' + t.duplicates.toLocaleString() + '.' : '') + (t.blocked ? ' Blocked ' + t.blocked + ' that looked like secrets.' : '');
     await Promise.all([count(), load()]);
   };
@@ -525,7 +529,8 @@ async function openSettings() {
         }, 'Saved.') }),
         el('button', { textContent: 'Reset to defaults', onclick: async () => {
           if (!confirm('Put every setting above back to how it started?')) return;
-          await put({ name: 'Hizuku', instructions: '', length: 'normal', creativity: 0.7, revise: true, moods: true, lookups: true, learning: true }, '');
+          await put({ name: 'Hizuku', instructions: '', length: 'normal', creativity: 0.7, slow: false, revise: true, moods: true, lookups: true, learning: true }, '');
+          await refresh().catch(() => {});
           openSettings();
         } })), note);
     if (!isAdmin) return;
@@ -606,7 +611,7 @@ async function ask(text) {
           const links = event.sources.filter((s) => /^https?:\/\//.test(s.url));
           if (links.length) box.append(el('div', { className: 'dim' }, 'Sources: ', ...links.flatMap((s, i) =>
             [i ? ', ' : '', el('a', { href: s.url, textContent: s.title, target: '_blank', rel: 'noopener noreferrer' })])));
-          const notes = [event.revised && 'Revised', event.learned && 'Learned ' + event.learned + (event.learned === 1 ? ' fact' : ' facts')].filter(Boolean);
+          const notes = [event.revised && 'Revised', event.learned && 'Learned ' + event.learned + (event.learned === 1 ? ' fact' : ' facts') + (event.learned_ms === null ? '' : ' in ' + event.learned_ms.toFixed(2) + ' ms')].filter(Boolean);
           if (notes.length) box.append(el('div', { className: 'dim', textContent: notes.join(' · ') }));
           showMood(event.mood);
           if (mine === view) { addActions(box, event.text); event.changes.forEach(addChange); }
@@ -641,6 +646,9 @@ $('memory').onclick = openMemory;
 $('code').onclick = openCode;
 $('settings').onclick = openSettings;
 $('keys').onclick = openKeys;
+$('slow').onchange = async (e) => {
+  try { await api('settings', { method: 'PUT', body: { slow: e.target.checked } }); } catch (error) { e.target.checked = !e.target.checked; showError(error); }
+};
 $('desktop').onclick = () => open('/desktop', '_blank');
 let findTimer;
 $('find').oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(() => refresh().catch(showError), 250); };

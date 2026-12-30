@@ -202,6 +202,7 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
         return send(res, 200, {
           name: key.name,
           admin: !!key.admin,
+          slow: store.settings(key.id).slow,
           mood: showMood(JSON.parse(key.mood)),
         });
       case 'GET settings':

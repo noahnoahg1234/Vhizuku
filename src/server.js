@@ -32,6 +32,7 @@ if (folder === undefined) {
   mkdirSync(folder, { recursive: true });
 }
 const bot = new Bot({ brain, store, files: openFolder(folder) });
+bot.warmUp();
 const onFolder = (root) => {
   store.saveOption('folder', root);
   bot.files = openFolder(root);
