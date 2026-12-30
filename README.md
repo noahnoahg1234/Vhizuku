@@ -11,7 +11,7 @@ npm install
 npm start
 ```
 
-The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your Hizuku admin key once. Open http://127.0.0.1:3000 and sign in with it.
+`npm install` downloads about 440 MB. The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your Hizuku admin key once. Open http://127.0.0.1:3000 and sign in with it.
 
 ## What it does
 
