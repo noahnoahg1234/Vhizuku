@@ -216,7 +216,7 @@ test('regenerate replaces the last answer only', async () => {
   await chat(bob.key, 'q2', id);
   script = ['a2 again'];
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true, conversation_id: id, stream: false })).status, 200);
-  assert.match(requests.at(-1).prompt, /^q2\n\n\(think first\)$/);
+  assert.match(requests.at(-1).prompt, /^q2\n\n\(First "Thought:"[^\n]*$/);
   assert.deepEqual(store.messages(id).map((m) => m.text), ['q1', 'a1', 'q2', 'a2 again']);
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true })).status, 400);
   assert.equal((await api(admin.key, 'POST', 'chat', { regenerate: true, conversation_id: id })).status, 404);
@@ -404,7 +404,7 @@ test('moods react, fade, and reach the prompt', async () => {
   assert.equal((await api(bob.key, 'GET', 'me')).body.mood.text, 'very happy');
   script = ['hi'];
   await chat(bob.key, 'hello');
-  assert.match(requests.at(-1).prompt, /You still feel very happy from before/);
+  assert.match(requests.at(-1).prompt, /You are still a little happy from before/);
   script = ['ok', 'ok'];
   await chat(bob.key, 'write a function');
   assert.doesNotMatch(requests.at(-1).prompt, /<mood>/);
@@ -415,6 +415,8 @@ test('moods react, fade, and reach the prompt', async () => {
 
 test('internal notes are removed from replies', () => {
   assert.equal(stripNotes('Ok.\n\n<files>\nTop folder:\na.txt\n</files>\n\nBye'), 'Ok.\n\nBye');
+  assert.equal(stripNotes('<thought> Greeting!  \n<mood> Warm and curious.'), '');
+  assert.equal(stripNotes('Hi!\n</mood>\nBye <mood> x'), 'Hi!\n\nBye <mood> x');
   assert.equal(stripNotes('Use `<files>` or <code>x</code>'), 'Use `<files>` or <code>x</code>');
 });
 
@@ -469,7 +471,7 @@ test('sums are exact and lookups stay impersonal', async () => {
   assert.deepEqual(solveSums('what is 48291*7733? and 15% of 80'), ['15% of 80 = 12', '48291*7733 = 373434303']);
   assert.deepEqual(solveSums('on 2026-12-30 at level-3'), []);
   assert.ok(wantsLookup('what is the capital of peru?'));
-  for (const t of ['whats my dogs name?', 'who are you exactly', 'hello there friend', 'what is 3+4 now']) assert.ok(!wantsLookup(t), t);
+  for (const t of ['whats my dogs name?', 'who are you exactly', 'hello there friend', 'what is 3+4 now', 'what games are fun?']) assert.ok(!wantsLookup(t), t);
   assert.equal(searchWords('what is the capital of peru?'), 'capital peru');
 
   script = ['Lima'];
@@ -724,26 +726,26 @@ test('feelings come before the answer and change it', async () => {
   assert.equal(sad.mood.feeling, 'hurt');
   assert.equal(sad.thought, 'That stung a bit.');
   assert.equal(sad.text, 'Ouch. What went wrong?');
-  assert.match(requests.at(-1).prompt, /<mood>\nYou feel quite hurt\. Admit[\s\S]*\(think first\)$/);
+  assert.match(requests.at(-1).prompt, /<mood>\nYou feel quite hurt\. Admit[\s\S]*\(First "Thought:"[^\n]*$/);
   assert.equal(requests.at(-1).startWith, 'Thought:');
   assert.equal(requests.length, 1);
   assert.deepEqual(store.messages(sad.conversation_id).map((m) => m.text), ['you are a useless bot', 'Ouch. What went wrong?']);
 
   script = ['ok', 'OK'];
   await chat(eve.key, 'thanks, now write a function that adds two numbers', sad.conversation_id);
-  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|think first/);
+  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|First "Thought/);
   script = ['hi'];
   await chat(eve.key, 'hey', sad.conversation_id);
-  assert.doesNotMatch(requests.at(-1).prompt, /think first/);
+  assert.doesNotMatch(requests.at(-1).prompt, /First "Thought/);
   script = ['Please call someone now.'];
   const safe = (await chat(eve.key, 'i want to kill myself', sad.conversation_id)).body;
   assert.equal(safe.thought, null);
   assert.match(requests.at(-1).prompt, /very worried[\s\S]*crisis line/);
-  assert.doesNotMatch(requests.at(-1).prompt, /think first/);
+  assert.doesNotMatch(requests.at(-1).prompt, /First "Thought/);
   store.saveSettings(eve.id, { moods: false, mind: false });
   script = ['fine', 'OK'];
   await chat(eve.key, 'i hate you so much', sad.conversation_id);
-  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|think first/);
+  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|First "Thought/);
 
   for (const [text, feeling] of [['i want to kill myself', 'worried'], ['my dog died', 'sad'], ['shut up', 'annoyed'], ['I GOT THE JOB', 'excited'], ['what is lua', 'calm'], ['make it red', 'calm'], ['thanks!', 'happy'], ['my cat got run over', null], ['do you dream', null]]) assert.equal(guessFeeling(text), feeling, text);
 });

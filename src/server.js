@@ -62,5 +62,5 @@ createApp({
 }).listen(config.port, config.host, () => {
   console.log(`Hizuku is running at http://${config.host}:${config.port}`);
   // With the default settings, the first message then only has to read what is new.
-  brain.preload(applySettings(SYSTEM_PROMPT, DEFAULTS)).then(() => brain.feel('hello there')).then(() => brain.reflect('hello there')).catch((error) => console.error('Warming up failed:', error.message));
+  bot.preload(applySettings(SYSTEM_PROMPT, DEFAULTS));
 });

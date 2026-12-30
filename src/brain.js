@@ -181,11 +181,12 @@ export class Brain {
   }
 
   /** Reads the system prompt ahead of time, so the first answer does not have to wait for it. */
-  async preload(system) {
+  async preload(system, { signal } = {}) {
     return this.enqueue(async () => {
+      signal?.throwIfAborted();
       const session = new LlamaChatSession({ contextSequence: this.sequence, chatWrapper: this.voice, systemPrompt: system });
       try {
-        await session.preloadPrompt('');
+        await session.preloadPrompt('', { signal });
       } finally {
         session.dispose({ disposeSequence: false });
       }
