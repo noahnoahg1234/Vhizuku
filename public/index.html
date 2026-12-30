@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hizuku</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f8f7; --panel: #ebeeec; --line: #cfd6d2; --text: #17211d; --dim: #5a6962; --accent: #0c6b52; --on-accent: #fff; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #121715; --panel: #1b2220; --line: #323d39; --text: #e6ece9; --dim: #98a7a0; --accent: #63d3ac; --on-accent: #06251b; --bad: #ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; height: 100dvh; display: flex; background: var(--bg); color: var(--text); font: 16px/1.55 system-ui, sans-serif; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 1px solid var(--line); background: transparent; border-radius: 8px; padding: 8px 14px; }
+  button.main { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; width: 100%; }
+  #login { margin: auto; width: min(420px, 90vw); display: grid; gap: 14px; }
+  h1 { margin: 0; font-size: 28px; }
+  #app { flex: 1; display: flex; min-width: 0; }
+  aside { width: 260px; flex: none; background: var(--panel); border-right: 1px solid var(--line); padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  aside h1 { font-size: 22px; }
+  #list { flex: 1; overflow-y: auto; display: grid; align-content: start; gap: 2px; }
+  .item { display: flex; align-items: center; }
+  .item > button { border: 0; padding: 7px 8px; }
+  .item > button:first-child { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item.on > button:first-child { background: var(--bg); font-weight: 600; }
+  .dim { color: var(--dim); font-size: 14px; }
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #menu { display: none; margin: 10px 0 0 12px; align-self: flex-start; }
+  #scroll { flex: 1; overflow-y: auto; padding: 24px 20px; }
+  .col { max-width: 760px; margin: 0 auto; width: 100%; }
+  .msg { margin-bottom: 22px; overflow-wrap: anywhere; }
+  .msg p { white-space: pre-wrap; margin: 0; }
+  .user { background: var(--panel); border-radius: 12px; padding: 10px 14px; margin-left: auto; width: fit-content; max-width: 85%; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; font: 14px/1.5 ui-monospace, monospace; }
+  code { font-family: ui-monospace, monospace; font-size: .92em; }
+  .error { color: var(--bad); }
+  a { color: var(--accent); }
+  form.chat { display: flex; gap: 10px; align-items: flex-end; padding: 0 20px 20px; }
+  form.chat textarea { resize: none; max-height: 200px; }
+  .fact { display: flex; gap: 12px; justify-content: space-between; align-items: start; border-bottom: 1px solid var(--line); padding: 10px 0; }
+  .fact span { overflow-wrap: anywhere; }
+  .row { display: flex; gap: 10px; margin: 14px 0; }
+  .row button { flex: none; }
+  label.check { display: flex; gap: 8px; align-items: center; }
+  label.check input { width: auto; }
+  @media (max-width: 720px) {
+    #menu { display: block; }
+    aside { position: fixed; inset: 0 auto 0 0; z-index: 2; transform: translateX(-100%); visibility: hidden; }
+    aside.open { transform: none; visibility: visible; }
+  }
+</style>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Hizuku</h1>
+  <label for="key">Your Hizuku API key</label>
+  <input id="key" type="password" placeholder="hzk_..." autocomplete="off" required>
+  <button class="main">Sign in</button>
+  <div class="error" id="loginError" role="alert"></div>
+</form>
+
+<div id="app" hidden>
+  <aside id="side">
+    <h1>Hizuku</h1>
+    <button class="main" id="new">New chat</button>
+    <button id="memory">Memory</button>
+    <div id="list"></div>
+    <div class="dim" id="usage"></div>
+    <button id="logout">Sign out</button>
+  </aside>
+  <main>
+    <button id="menu" aria-controls="side">Chats</button>
+    <div id="scroll"><div class="col" id="view"></div></div>
+    <form class="chat col" id="chat">
+      <textarea id="input" rows="1" placeholder="Ask anything, or teach Hizuku something" aria-label="Message"></textarea>
+      <button class="main" id="send">Send</button>
+    </form>
+  </main>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+let key = localStorage.getItem('hizuku-key');
+let current = null;   // open conversation id
+let running = null;   // AbortController while a reply streams
+let view = 0;         // bumped on navigation so stale responses are dropped
+
+async function api(path, { method = 'GET', body, signal } = {}) {
+  const res = await fetch('/v1/' + path, {
+    method, signal,
+    headers: { authorization: 'Bearer ' + key, ...(body && { 'content-type': 'application/json' }) },
+    body: body && JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const { error } = await res.json().catch(() => ({}));
+    throw Object.assign(new Error(error || 'Request failed (' + res.status + ')'), { status: res.status });
+  }
+  return res;
+}
+const get = async (path) => (await api(path)).json();
+
+// Everything is added as text nodes, so replies can never inject HTML.
+function render(target, text) {
+  target.replaceChildren();
+  text.split(/^```/m).forEach((part, i) => {
+    if (i % 2) {
+      target.append(el('pre', {}, el('code', { textContent: part.replace(/^[^\n]*\n?/, '').replace(/\n$/, '') })));
+    } else if (part.trim()) {
+      const p = el('p');
+      part.replace(/^\s*\n|\s+$/g, '').split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/).forEach((s, j) => {
+        if (j % 2 === 0) p.append(s);
+        else if (s[0] === '`') p.append(el('code', { textContent: s.slice(1, -1) }));
+        else p.append(el('strong', { textContent: s.slice(2, -2) }));
+      });
+      target.append(p);
+    }
+  });
+}
+
+function addMessage(role, text) {
+  const box = el('div', { className: 'msg ' + role });
+  if (role === 'user') box.append(el('p', { textContent: text }));
+  else render(box, text);
+  $('view').append(box);
+  return box;
+}
+const toBottom = () => { $('scroll').scrollTop = $('scroll').scrollHeight; };
+const showError = (error) => $('view').append(el('div', { className: 'msg error', textContent: error.message }));
+
+function navigate() {
+  running?.abort();
+  $('side').classList.remove('open');
+  $('view').replaceChildren();
+  return ++view;
+}
+
+async function refresh() {
+  const [chats, usage] = await Promise.all([get('conversations'), get('usage')]);
+  const n = (x) => new Intl.NumberFormat().format(x);
+  $('usage').textContent = n(usage.tokens_used) + ' of ' + n(usage.token_limit) + ' tokens used';
+  $('list').replaceChildren(...chats.map((c) => {
+    const open = el('button', { textContent: c.title, title: c.title, onclick: () => openChat(c.id) });
+    const del = el('button', { textContent: '×', ariaLabel: 'Delete ' + c.title, onclick: async () => {
+      if (!confirm('Delete this chat? Things Hizuku learned from it stay in memory.')) return;
+      try {
+        await api('conversations/' + c.id, { method: 'DELETE' });
+        if (current === c.id) newChat();
+        await refresh();
+      } catch (e) { showError(e); }
+    } });
+    return el('div', { className: 'item' + (c.id === current ? ' on' : '') }, open, del);
+  }));
+}
+
+function newChat() {
+  navigate();
+  current = null;
+  $('chat').hidden = false;
+  $('view').append(el('p', { className: 'dim', textContent: 'Tell Hizuku something and it will remember it for good. Shared facts can come up in anyone\'s chat; personal ones stay with you.' }));
+  document.querySelector('.item.on')?.classList.remove('on');
+  $('input').focus();
+}
+
+async function openChat(id) {
+  const mine = navigate();
+  current = id;
+  $('chat').hidden = false;
+  try {
+    const messages = await get('conversations/' + id);
+    if (mine !== view) return;
+    messages.forEach((m) => addMessage(m.role, m.text));
+    toBottom();
+    await refresh();
+  } catch (e) { if (mine === view) showError(e); }
+}
+
+function openMemory() {
+  const mine = navigate();
+  current = null;
+  $('chat').hidden = true;
+  document.querySelector('.item.on')?.classList.remove('on');
+  const q = el('input', { type: 'search', placeholder: 'Search memory', ariaLabel: 'Search memory' });
+  const teach = el('textarea', { rows: 4, placeholder: 'One fact per line', ariaLabel: 'Facts to teach, one per line' });
+  const only = el('input', { type: 'checkbox' });
+  const note = el('div', { className: 'dim', role: 'status' });
+  const list = el('div');
+  const load = async () => {
+    try {
+      const facts = await get('memory' + (q.value.trim() ? '?q=' + encodeURIComponent(q.value) : ''));
+      if (mine !== view) return;
+      list.replaceChildren(...facts.map((f) => el('div', { className: 'fact' },
+        el('span', {}, f.text, el('span', { className: 'dim', textContent: f.private ? '  (only you)' : '' })),
+        el('button', { textContent: 'Forget', onclick: async () => {
+          try { await api('memory/' + f.id, { method: 'DELETE' }); await load(); } catch (e) { note.textContent = e.message; }
+        } }))));
+      if (!facts.length) list.append(el('p', { className: 'dim', textContent: 'Nothing here yet.' }));
+    } catch (e) { note.textContent = e.message; }
+  };
+  const save = el('button', { className: 'main', textContent: 'Teach', onclick: async () => {
+    const facts = teach.value.split('\n').filter((l) => l.trim());
+    if (!facts.length) return;
+    try {
+      const r = await (await api('memory', { method: 'POST', body: { facts, private: only.checked } })).json();
+      note.textContent = r.saved + ' saved, ' + r.duplicates + ' already known'
+        + (r.blocked ? ', ' + r.blocked + ' blocked (looks like a password, key or card number)' : '')
+        + (r.invalid ? ', ' + r.invalid + ' too long' : '');
+      teach.value = '';
+      await load();
+    } catch (e) { note.textContent = e.message; }
+  } });
+  $('view').append(
+    el('h1', { textContent: 'Memory' }), teach,
+    el('div', { className: 'row' }, save, el('label', { className: 'check' }, only, 'Only I can recall this')),
+    note,
+    el('form', { className: 'row', onsubmit: (e) => { e.preventDefault(); load(); } }, q, el('button', { textContent: 'Search' })),
+    list);
+  load();
+}
+
+async function ask(text) {
+  const mine = view;
+  const abort = running = new AbortController();
+  if (!current) $('view').replaceChildren();
+  addMessage('user', text);
+  const box = addMessage('assistant', '');
+  const status = el('div', { className: 'dim', role: 'status', textContent: 'Thinking...' });
+  $('view').append(status);
+  $('send').textContent = 'Stop';
+  toBottom();
+  let reply = '';
+  try {
+    const res = await api('chat', { method: 'POST', body: { message: text, conversation_id: current ?? undefined }, signal: abort.signal });
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '', finished = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      const events = buffer.split('\n\n');
+      buffer = events.pop();
+      for (const raw of events) {
+        const event = JSON.parse(raw.slice(6));
+        if (event.type === 'error') throw new Error(event.error);
+        if (event.type === 'status') status.textContent = { web_search: 'Searching the web...', remember: 'Saving to memory...', recall: 'Checking memory...' }[event.tool] ?? 'Working...';
+        if (event.type === 'text') {
+          const s = $('scroll'), pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
+          status.textContent = '';
+          render(box, reply += event.text);
+          if (pinned) toBottom();
+        }
+        if (event.type === 'done') {
+          finished = true;
+          if (mine === view) current = event.conversation_id;
+          const links = event.sources.filter((s) => /^https?:\/\//.test(s.url));
+          if (links.length) box.append(el('div', { className: 'dim' }, 'Sources: ', ...links.flatMap((s, i) =>
+            [i ? ', ' : '', el('a', { href: s.url, textContent: s.title, target: '_blank', rel: 'noopener noreferrer' })])));
+        }
+      }
+    }
+    if (!finished) throw new Error('The connection dropped before the reply finished.');
+  } catch (e) {
+    if (mine === view) showError(e.name === 'AbortError' ? new Error('Stopped. This message was not saved to the chat.') : e);
+  } finally {
+    status.remove();
+    if (running === abort) { running = null; $('send').textContent = 'Send'; }
+    refresh().catch(() => {});
+  }
+}
+
+$('chat').onsubmit = (e) => {
+  e.preventDefault();
+  if (running) return running.abort();
+  const text = $('input').value.trim();
+  if (!text) return;
+  $('input').value = '';
+  $('input').style.height = '';
+  ask(text);
+};
+$('input').onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!running) $('chat').requestSubmit(); }
+};
+$('input').oninput = (e) => { e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 2 + 'px'; };
+$('new').onclick = newChat;
+$('memory').onclick = openMemory;
+$('menu').onclick = () => $('side').classList.toggle('open');
+$('scroll').onclick = () => $('side').classList.remove('open');
+$('logout').onclick = () => { localStorage.removeItem('hizuku-key'); location.reload(); };
+
+async function start() {
+  try {
+    await refresh();
+    localStorage.setItem('hizuku-key', key);
+    $('login').hidden = true;
+    $('app').hidden = false;
+    newChat();
+  } catch (e) {
+    $('login').hidden = false;
+    $('loginError').textContent = e.message;
+  }
+}
+$('login').onsubmit = (e) => { e.preventDefault(); key = $('key').value.trim(); start(); };
+if (key) start(); else $('login').hidden = false;
+</script>
+</body>
+</html>

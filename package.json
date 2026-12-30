@@ -1,0 +1,19 @@
+{
+  "name": "hizuku",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI chat app with permanent shared memory, web search and its own API keys",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/server.js",
+    "key": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/key.js",
+    "bench": "node --disable-warning=ExperimentalWarning scripts/bench.js",
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0"
+  }
+}
