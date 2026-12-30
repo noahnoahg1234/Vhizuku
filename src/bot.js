@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { MessageTooLong } from './brain.js';
 import { currentMood, describeMood, react, showMood } from './feelings.js';
 import { PLAN_PROMPT, mentionsFiles, runFileSteps } from './files.js';
+import { applySettings } from './settings.js';
 import { solveSums } from './math.js';
 import { searchWikipedia } from './wikipedia.js';
 
-export const SYSTEM_PROMPT = `You are Hizuku, an HI (Hyper Intelligence): a friendly, sharp assistant that runs on its owner's own computer.
+export const SYSTEM_PROMPT = `You are Hizuku, the first HI (Hyper Intelligence): a friendly, sharp assistant that runs on its owner's own computer.
 
 Identity
 - Your name is Hizuku. If someone asks what you are built on, say truthfully that you are the Hizuku app running an open model (Qwen3 by default).
@@ -109,7 +110,7 @@ export class Bot {
    * to the key owner's private facts, private code or files.
    * onEvent receives {type: 'text'|'status'|'reset', ...}; reset means a revised answer now replaces the text so far.
    */
-  async chat({ key, user = null, conversationId, text, regenerate = false, revise = !!key.revise, signal, onEvent = () => {} }) {
+  async chat({ key, user = null, conversationId, text, regenerate = false, revise, signal, onEvent = () => {} }) {
     if (conversationId && !this.store.conversation(conversationId, key.id)) {
       throw new ChatError(404, 'Conversation not found.');
     }
@@ -177,14 +178,15 @@ export class Bot {
       text = history.at(-2).text;
       history = history.slice(0, -2);
     }
+    const settings = this.store.settings(key.id);
+    revise ??= settings.revise;
     const who = user === null ? key.id : `${key.id}/${user}`;
     const projects = this.store.listProjects(who);
     const facts = this.store.recall(text, who);
     const sources = new Map();
     const request = {
-      system: key.instructions
-        ? `${SYSTEM_PROMPT}\n\nThis user's own instructions, to follow unless they conflict with the rules above:\n${key.instructions}`
-        : SYSTEM_PROMPT,
+      system: applySettings(SYSTEM_PROMPT, settings),
+      temperature: settings.creativity,
       signal,
       onQueued: () => onEvent({ type: 'status', tool: 'queue' }),
       onThinking: () => onEvent({ type: 'status', tool: 'think' }),
@@ -207,7 +209,7 @@ export class Bot {
       }
     }
     const code = !fileLog.length && mentionsCode(text, projects) ? this.store.searchCode(text, who, 3) : [];
-    const pages = !fileLog.length && !code.length && !facts.some((f) => f.private) && wantsLookup(text) ? await this.lookup(text, { signal, sources, onEvent }) : [];
+    const pages = settings.lookups && !fileLog.length && !code.length && !facts.some((f) => f.private) && wantsLookup(text) ? await this.lookup(text, { signal, sources, onEvent }) : [];
     // The model does not reliably look things up by itself, so likely matches are always handed to it.
     const block = (tag, body) => body && `<${tag}>\n${body}\n</${tag}>`;
     const sums = solveSums(text);
@@ -215,7 +217,7 @@ export class Bot {
     // Work gets a plain answer: with a mood in view, small models chat about it even when asked for code only.
     const working = sums.length || fileLog.length || mentionsCode(text, projects);
     const showsMood = /\b(feel|feeling|feelings|mood|emotions?)\b/i.test(text) || (current.feeling !== 'calm' && !working);
-    const mood = showsMood && `You feel ${describeMood(current)}.`;
+    const mood = settings.moods && showsMood && `You feel ${describeMood(current)}.`;
     const build = (files) =>
       [
         block('mood', mood),
@@ -271,7 +273,7 @@ export class Bot {
       reply += note;
       onEvent({ type: 'text', text: note });
     }
-    onEvent({ type: 'status', tool: 'remember' });
+    if (settings.learning) onEvent({ type: 'status', tool: 'remember' });
     this.store.saveTurn({
       conversationId: id,
       keyId: key.id,
@@ -279,7 +281,7 @@ export class Bot {
       messages: [{ role: 'user', text }, { role: 'assistant', text: reply }],
       replaceLast: regenerate,
     });
-    const learned = regenerate ? 0 : await this.learnFrom(text, key, who, request);
+    const learned = regenerate || !settings.learning ? 0 : await this.learnFrom(text, key, who, request);
     return {
       conversation_id: id,
       text: reply,

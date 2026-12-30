@@ -4,9 +4,9 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { chunkCode, usablePath, usableText } from './code.js';
 import { containsSecret } from './secrets.js';
+import { DEFAULTS } from './settings.js';
 
 export const MAX_FACT_LENGTH = 2000;
-export const MAX_INSTRUCTIONS = 2000;
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -101,6 +101,7 @@ export class Store {
     // Columns added after the first release, for databases made before them.
     const columns = new Set(this.db.prepare('PRAGMA table_info(keys)').all().map((c) => c.name));
     if (!columns.has('revise')) this.db.exec('ALTER TABLE keys ADD COLUMN revise INTEGER NOT NULL DEFAULT 1');
+    if (!columns.has('config')) this.db.exec("ALTER TABLE keys ADD COLUMN config TEXT NOT NULL DEFAULT '{}'");
     if (!columns.has('mood')) this.db.exec("ALTER TABLE keys ADD COLUMN mood TEXT NOT NULL DEFAULT 'null'");
     if (!columns.has('instructions')) this.db.exec("ALTER TABLE keys ADD COLUMN instructions TEXT NOT NULL DEFAULT ''");
     this.insertFact = this.db.prepare(
@@ -155,8 +156,18 @@ export class Store {
       .changes > 0;
   }
 
-  saveSettings(keyId, { revise, instructions }) {
-    this.db.prepare('UPDATE keys SET revise = ?, instructions = ? WHERE id = ?').run(revise ? 1 : 0, instructions, keyId);
+  /** Every setting of a key. revise and instructions have their own columns, from before the others existed. */
+  settings(keyId) {
+    const row = this.db.prepare('SELECT revise, instructions, config FROM keys WHERE id = ?').get(keyId);
+    return { ...DEFAULTS, ...JSON.parse(row.config), revise: !!row.revise, instructions: row.instructions };
+  }
+
+  /** Changes only the settings given. */
+  saveSettings(keyId, change) {
+    const { revise, instructions, ...config } = { ...this.settings(keyId), ...change };
+    this.db
+      .prepare('UPDATE keys SET revise = ?, instructions = ?, config = ? WHERE id = ?')
+      .run(revise ? 1 : 0, instructions, JSON.stringify(config), keyId);
   }
 
   mood(keyId) {
@@ -219,6 +230,10 @@ export class Store {
          ORDER BY facts_fts.rank LIMIT ?`,
       )
       .all(match, keyId, limit);
+  }
+
+  countFacts(keyId) {
+    return this.db.prepare(`SELECT count(*) AS n FROM facts WHERE private_to IN ('', ?)`).get(keyId).n;
   }
 
   recentFacts(keyId, limit = 50) {
