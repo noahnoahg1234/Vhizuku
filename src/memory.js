@@ -143,6 +143,25 @@ export class Memory {
     }
   }
 
+  /** The texts that best fit a query: by meaning when possible, else by shared words. */
+  async closest(query, texts, limit) {
+    if (!texts.length) return [];
+    const words = (t) => new Set((t.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []));
+    let score;
+    try {
+      if (!this.embedder) throw new Error('no embedder');
+      const wanted = await this.embedder.embed(query, 'query');
+      this.placed ??= new Map();
+      for (const t of texts) if (!this.placed.has(t)) this.placed.set(t, await this.embedder.embed(t, 'document'));
+      if (this.placed.size > 2000) this.placed.clear();
+      score = (t) => (this.placed.get(t) ?? []).reduce((n, x, i) => n + x * wanted[i], 0) / 127 / 127 - CLOSE_ENOUGH;
+    } catch {
+      const wanted = words(query);
+      score = (t) => [...words(t)].filter((w) => wanted.has(w)).length;
+    }
+    return texts.map((t) => [score(t), t]).filter(([n]) => n > 0).sort((a, b) => b[0] - a[0]).slice(0, limit).map(([, t]) => t);
+  }
+
   async count(who) {
     const bulk = this.shards?.used ? await this.shards.all('count', who) : [];
     return bulk.reduce((a, b) => a + b, this.store.countFacts(who));

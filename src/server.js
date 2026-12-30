@@ -1,5 +1,6 @@
 import { createApp } from './app.js';
-import { Bot } from './bot.js';
+import { Bot, SYSTEM_PROMPT } from './bot.js';
+import { DEFAULTS, applySettings } from './settings.js';
 import { Brain } from './brain.js';
 import { BRAINS } from './brains.js';
 import { config } from './config.js';
@@ -60,4 +61,6 @@ createApp({
   linux: new LinuxFiles(join(dataDir, 'vm')),
 }).listen(config.port, config.host, () => {
   console.log(`Hizuku is running at http://${config.host}:${config.port}`);
+  // With the default settings, the first message then only has to read what is new.
+  brain.preload(applySettings(SYSTEM_PROMPT, DEFAULTS)).then(() => brain.reflect('hello there')).catch((error) => console.error('Warming up failed:', error.message));
 });

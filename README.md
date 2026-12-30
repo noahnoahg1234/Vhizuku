@@ -21,11 +21,14 @@ The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your 
 - **Shared or private:** facts are shared with all users by default. Hizuku marks personal ones private to the person who said them, which is the model's judgement, so check the Memory page.
 - **Fast learning:** on the Memory page, pick text files or name a topic to learn its Wikipedia article. Big files are split over the CPU's cores. On a 4-core cloud machine a 300,000 line file learned at 238 things per millisecond through the page, and `npm run bench` reached 414 without it. Each line, or each sentence of a long line, is one thing. Big files (over about 200 KB) are found by words only, not meaning. This is stored and searched, not trained into the model, and things are forgotten one at a time, so try a small file first. After each chat answer it also picks the facts out of your message, which takes a few seconds.
 - **Learns code:** on the Code page, pick files or a whole project folder. It indexed about 1,190 lines per millisecond in the same benchmark. Learned code is private to you unless you tick the share box. Relevant pieces are looked up when you ask about your project. This is search, not training: it finds your code, it does not become a better programmer. Secrets files, packages and images are skipped, and lines that look like passwords or keys are hidden.
-- **Always revise:** Hizuku checks and rewrites every answer before finishing. It takes about twice as long. Turn it off in Settings. Very long answers are not revised, because they would not fit in its memory twice.
+- **Always revise:** Hizuku checks every answer and rewrites it only if something needs fixing. Turn it off in Settings. Small talk and very long answers are not checked.
 - **Moods:** Hizuku reacts to what you say with a feeling that colors how it talks and fades over a few hours. Each person gets their own. The feelings are simulated, and it says so if sincerely asked.
 - **Files:** Hizuku can list, search and read text files in one folder (`hizuku-files` until you pick another in Settings), and create, change, move or delete them. Every change is shown first and waits for you to press Approve. Replaced and deleted files are kept in `data/trash`. Only admin keys can use files. Hidden files, secrets and anything outside the folder are off limits.
-- **Slow mode:** the switch above the message box. Hizuku writes working notes, answers from them, then revises, so answers take about twice as long. In a five problem test it scored the same as normal mode. What you say is learned straight away, usually in under a tenth of a millisecond, without waiting for the model. Those facts are private to you, and only plain statements are kept.
-- **Settings:** name, personality, answer length and creativity, and switches for always revise, moods, lookups and learning. Each key has its own, so sign in with a game's key to set up the AI in that game.
+- **Quick replies:** short messages get short answers, and learning happens after the answer is out, stepping aside if you write again. Seven chat messages that used to take 247 seconds in total take about 63 on a 4-core machine without a graphics card.
+- **Its own browser:** mention a web address and Hizuku opens it, along with up to two links there that fit your question, all at once. The Browser page shows you what it sees: text and links, no scripts or cookies. It cannot search the whole web, some sites turn automated readers away, and it never opens addresses on your own network. Game players cannot use it.
+- **A mind:** once you have told it a few new things and nobody is talking, Hizuku thinks them over and keeps insights, connections and questions to ask you. See them on the Mind page. They are simulated guesses, private to you.
+- **Slow mode:** the switch above the message box. Hizuku writes working notes, answers from them, then checks the answer, so it takes longer. In a five problem test it scored the same as normal mode. What you say is learned straight away, usually in under a tenth of a millisecond, without waiting for the model. Those facts are private to you, and only plain statements are kept.
+- **Settings:** name, personality, eight ways of talking from friendly to pirate, emojis, answer length and creativity, and switches for always revise, moods, the browser, the mind, lookups and learning. Each key has its own, so sign in with a game's key to set up the AI in that game.
 - **Chat tools:** try again, rename, search, export and copy.
 - **Desktop:** a small PC and phone in the browser with 21 apps, including a web browser, code runner, terminal, files, paint, camera, maps and games. See below.
 - **Roblox Studio:** a ready-made module that lets a game talk to Hizuku. See below.
@@ -33,7 +36,7 @@ The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your 
 - **Safeguards:** general chat follows safety rules in the system prompt (`src/bot.js`); coding requests get straight answers without lectures. These rules and the model's own training are all there is, so think about who you give keys to.
 - **No secrets in memory:** text that looks like a password, API key or card number is not saved as a fact. Chat history is saved as typed and is visible only to its owner.
 
-Chats stay on your computer. Two things go out: the words of a general question when Hizuku checks Wikipedia, and whatever you open in the Desktop's browser and maps. Questions that mention you, or that match a private memory, are not looked up.
+Chats stay on your computer. Three things go out: the words of a general question when Hizuku checks Wikipedia, the web addresses you mention, and whatever you open in the Desktop's browser and maps. Questions that mention you, or that match a private memory, are not looked up.
 
 ## Desktop
 
@@ -72,7 +75,7 @@ Send `Authorization: Bearer hzk_...` with every request.
 
 | Request | Does |
 |---|---|
-| `POST /v1/chat` `{message, conversation_id?, user?, revise?, stream?}` | Chat. Streams events unless `stream` is `false`. After a `reset` event, discard the text so far: a revised answer follows |
+| `POST /v1/chat` `{message, conversation_id?, user?, revise?, stream?}` | Chat. Streams events unless `stream` is `false`. After a `reset` event, discard the text so far: a revised answer follows. After `done`, a `learned` event says what was learned |
 | `POST /v1/chat` `{regenerate: true, conversation_id}` | Answer the last message again |
 | `POST /v1/ask` (same fields), then `GET /v1/jobs/:id?wait=20` | Ask now, collect the answer later. For clients that cannot wait on one long request |
 | `GET /v1/conversations?q=`, `GET`, `PATCH {title}` or `DELETE /v1/conversations/:id` | Your chats |
@@ -80,7 +83,9 @@ Send `Authorization: Bearer hzk_...` with every request.
 | `GET`, `PUT /v1/files` `{folder}` | The folder Hizuku can use, or `null` to turn files off (admin only) |
 | `GET /v1/changes?conversation_id=`, `POST /v1/changes/:id` `{approve}` | File changes waiting for a decision (admin only) |
 | `POST /v1/learn` `{text}` or `{topic}`, with `private?` | Learn a whole text, or a Wikipedia article |
-| `GET`, `PUT /v1/settings` `{name?, instructions?, length?, creativity?, slow?, revise?, moods?, lookups?, learning?}` | Your settings. `PUT` changes only what you send |
+| `GET /v1/mind`, `POST /v1/mind`, `DELETE /v1/mind/:id` | See its thoughts, make it think now, forget a thought |
+| `POST /v1/browse` `{url}` | Read a public page as `{title, text, links}` |
+| `GET`, `PUT /v1/settings` `{name?, instructions?, style?, emojis?, length?, creativity?, slow?, revise?, moods?, browsing?, mind?, lookups?, learning?}` | Your settings. `PUT` changes only what you send |
 | `GET /v1/memory?q=` | Search memory, or list the latest facts |
 | `POST /v1/memory` `{facts: [...], private?}` | Teach facts in bulk (20 MB per request) |
 | `DELETE /v1/memory/:id` | Forget a fact you taught (admins: any shared fact) |
