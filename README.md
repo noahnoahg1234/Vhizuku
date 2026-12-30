@@ -1,32 +1,34 @@
 # Hizuku
 
-An AI chat app with permanent memory that every user shares. Tell it something once, and it comes up again whenever anyone mentions it.
+A Hyper Intelligence (HI) chat app that thinks on your own computer, with permanent memory that every user shares. No AI company account, no AI key, no per-message bill.
 
 ## Run it
 
-Needs Node 22.13 or newer and a Claude API key from https://platform.claude.com.
+Needs Node 22.13 or newer, about 4 GB of free disk space, and 8 GB of memory or more.
 
 ```bash
 npm install
-cp .env.example .env   # then put your ANTHROPIC_API_KEY in .env
 npm start
 ```
 
-The first start prints your Hizuku admin key once. Open http://127.0.0.1:3000 and sign in with it.
+The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your Hizuku admin key once. Open http://127.0.0.1:3000 and sign in with it.
 
 ## What it does
 
-- **Knowledge:** Claude answers, with web search for anything recent or uncertain. It is told to say when it doesn't know.
+- **Its own brain:** it runs an open model, Qwen3 4B Instruct by default, inside the app using [node-llama-cpp](https://node-llama-cpp.withcat.ai). It was not trained from scratch. A graphics card is used when there is a supported one.
+- **Knowledge:** the model's own knowledge plus Wikipedia lookups. A model this size makes mistakes, so check anything important.
 - **Permanent memory:** facts are stored in SQLite (`data/hizuku.db`) and matched to every new message by keyword. Back that file up: it is the memory.
 - **Shared or private:** facts are shared with all users by default. Hizuku marks personal ones private to the person who said them, which is the model's judgement, so check the Memory page.
 - **Fast learning:** `npm run bench` measures it. Bulk teaching saved about 126 facts per millisecond for 500,000 facts on a 4-core cloud machine, and about 98 for 2 million. Facts learned in chat arrive at the speed of the conversation.
 - **API keys:** each person or app gets their own `hzk_` key with a lifetime limit of 5 billion tokens. Only a hash is stored.
-- **Safeguards:** general chat follows safety rules in the system prompt (`src/bot.js`). Coding requests get straight answers without lectures. Claude's own built-in safety applies to everything and cannot be switched off.
+- **Safeguards:** general chat follows safety rules in the system prompt (`src/bot.js`); coding requests get straight answers without lectures. These rules and the model's own training are all there is, so think about who you give keys to.
 - **No secrets in memory:** text that looks like a password, API key or card number is not saved as a fact. Chat history is saved as typed and is visible only to its owner.
 
-## Cost
+Chats stay on your computer. The only thing sent out is the search words when Hizuku looks something up on Wikipedia.
 
-Claude usage is billed to your `ANTHROPIC_API_KEY`. The limit of 5 billion tokens per key is not a spending cap you would want to reach: that is thousands of dollars or more. Set a spend limit in the Claude Console, and lower `HIZUKU_TOKEN_LIMIT` before you share keys. The limit is checked between requests, so the last one can go slightly over.
+## Make it smarter
+
+Set `HIZUKU_BRAIN` in a `.env` file (see `.env.example`) to a bigger GGUF chat model that supports tools. Bigger models need more memory and run slower without a good graphics card. It answers one message at a time; others wait in line.
 
 ## API
 

@@ -1,7 +1,6 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import Anthropic from '@anthropic-ai/sdk';
-import { ChatError, visibleMessages } from './bot.js';
+import { ChatError } from './bot.js';
 
 const MAX_BODY = 20 * 1024 * 1024;
 const MAX_MESSAGE = 200_000;
@@ -32,16 +31,7 @@ function send(res, status, body) {
 
 function describeError(error) {
   if (error instanceof ChatError) return { status: error.status, message: error.message };
-  if (error instanceof Anthropic.APIUserAbortError) return { status: 499, message: 'Cancelled.' };
   console.error(error);
-  if (error instanceof Anthropic.AuthenticationError) {
-    return { status: 502, message: 'The server\'s ANTHROPIC_API_KEY is missing or wrong.' };
-  }
-  if (error instanceof Anthropic.RateLimitError) return { status: 503, message: 'Claude is busy. Try again shortly.' };
-  if (error instanceof Anthropic.APIError) return { status: 502, message: 'Claude returned an error. Check the server log.' };
-  if (error instanceof Anthropic.AnthropicError || /authentication method/i.test(error?.message)) {
-    return { status: 502, message: 'Could not call Claude. Is ANTHROPIC_API_KEY set on the server?' };
-  }
   return { status: 500, message: 'Something went wrong. Check the server log.' };
 }
 
@@ -106,7 +96,7 @@ export function createApp({ store, bot, tokenLimit }) {
         return send(res, 200, store.listConversations(key.id));
       case 'GET conversations/:id':
         if (!store.conversation(id, key.id)) throw new ChatError(404, 'Conversation not found.');
-        return send(res, 200, visibleMessages(store.messages(id)));
+        return send(res, 200, store.messages(id));
       case 'DELETE conversations/:id':
         if (bot.busy.has(id)) throw new ChatError(409, 'Hizuku is still answering in this conversation.');
         if (!store.deleteConversation(id, key.id)) throw new ChatError(404, 'Conversation not found.');

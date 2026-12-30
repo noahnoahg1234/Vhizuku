@@ -202,11 +202,12 @@ export class Store {
       .all(keyId);
   }
 
+  /** Visible messages, oldest first, as {role, text}. */
   messages(conversationId) {
     return this.db
       .prepare('SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id')
       .all(conversationId)
-      .map((m) => ({ role: m.role, content: JSON.parse(m.content) }));
+      .map((m) => ({ role: m.role, text: m.content }));
   }
 
   /** Appends a finished turn, creating the conversation on its first turn. */
@@ -219,7 +220,7 @@ export class Store {
         )
         .run(conversationId, keyId, title, Date.now());
       const insert = this.db.prepare('INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)');
-      for (const m of messages) insert.run(conversationId, m.role, JSON.stringify(m.content));
+      for (const m of messages) insert.run(conversationId, m.role, m.text);
     });
   }
 
