@@ -30,6 +30,18 @@ export class Mind {
     return this.memory.closest(text, thoughts, 2);
   }
 
+  /** The question to start a new chat with, or null. */
+  opener(keyId) {
+    const question = this.store.thoughts(keyId).find((t) => t.kind === 'question' && !t.used);
+    return question ? { id: question.id, text: question.text } : null;
+  }
+
+  openWith(keyId, id) {
+    const question = this.store.thoughts(keyId).find((t) => t.id === id && t.kind === 'question');
+    if (question) this.store.useThought(id);
+    return question?.text ?? null;
+  }
+
   /** Something it has been wanting to ask, each only once. */
   nextQuestion(keyId) {
     const question = this.store.thoughts(keyId).find((t) => t.kind === 'question' && !t.used);

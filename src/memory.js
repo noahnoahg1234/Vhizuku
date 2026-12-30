@@ -73,8 +73,9 @@ class Shards {
  * embedder turns text into a list of numbers that is close for texts with close meanings. Without one, only words match.
  */
 export class Memory {
-  constructor({ store, directory, embedder = null, isBusy = () => false }) {
-    Object.assign(this, { store, embedder: null, isBusy });
+  /** takeTurn runs a job when no other model is running: two at once fight over the CPU and both crawl. */
+  constructor({ store, directory, embedder = null, isBusy = () => false, takeTurn = (job) => job() }) {
+    Object.assign(this, { store, embedder: null, isBusy, takeTurn });
     this.shards = directory ? new Shards(directory) : null;
     this.vectors = new Map();
     this.working = null;
@@ -84,7 +85,7 @@ export class Memory {
 
   /** Turns on searching by meaning. The model can arrive later, so a slow download never holds up a start. */
   useEmbedder(embedder) {
-    this.embedder = embedder;
+    this.embedder = { embed: (text, kind) => this.takeTurn(() => embedder.embed(text, kind)) };
     this.vectors = new Map(this.store.loadVectors());
     this.wake();
   }
@@ -186,10 +187,15 @@ export class Memory {
 
   /** Works out the meaning of new facts in the background, pausing while someone is waiting for an answer. */
   wake() {
-    if (!this.embedder || this.working || this.closed) return this.working;
-    this.working = this.index()
+    if (!this.embedder || this.closed) return this.working;
+    // Facts can arrive while the last round is finishing, so it always looks once more.
+    this.again = !!this.working;
+    this.working ??= this.index()
       .catch((error) => console.error('Working out meanings failed:', error.message))
-      .finally(() => { this.working = null; });
+      .then(() => {
+        this.working = null;
+        return this.again ? this.wake() : undefined;
+      });
     return this.working;
   }
 

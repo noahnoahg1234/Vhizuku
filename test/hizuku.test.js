@@ -7,7 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
-import { Bot, fittingLinks, passages, searchWords, stripNotes, wantsLookup } from '../src/bot.js';
+import { guessFeeling } from '../src/sense.js';
+import { Bot, splitThought, fittingLinks, passages, searchWords, stripNotes, wantsLookup } from '../src/bot.js';
 import { MessageTooLong } from '../src/brain.js';
 import { chunkCode } from '../src/code.js';
 import { createServer } from 'node:http';
@@ -29,17 +30,17 @@ import { Store, toFtsQuery } from '../src/db.js';
 let script = [];
 let requests = [];
 let learnable = [];
-let feeling = {};
 let plan = [];
 let thoughts = [];
 const brain = {
   canRevise: () => true,
   waiting: 0,
+  feel: async () => 'calm',
   think: async () => thoughts,
   fits: () => true,
   async reflect() {
     if (learnable instanceof Error) throw learnable;
-    return { facts: learnable, ...feeling };
+    return { facts: learnable };
   },
   planFileStep: async () => plan.shift() ?? { action: 'done' },
   async reply(request) {
@@ -81,7 +82,7 @@ before(async () => {
   bob = store.createKey({ name: 'bob' });
   for (const k of [admin, bob]) store.saveSettings(k.id, { revise: false, instructions: '' });
 });
-beforeEach(async () => { await settled(); script = []; requests = []; learnable = []; plan = []; thoughts = []; feeling = { feeling: 'calm', strength: 1 }; });
+beforeEach(async () => { await settled(); script = []; requests = []; learnable = []; plan = []; thoughts = []; });
 after(() => { app.close(); store.close(); rmSync(vmDir, { recursive: true }); });
 
 test('a fact one person teaches is recalled when another mentions it', async () => {
@@ -215,7 +216,7 @@ test('regenerate replaces the last answer only', async () => {
   await chat(bob.key, 'q2', id);
   script = ['a2 again'];
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true, conversation_id: id, stream: false })).status, 200);
-  assert.match(requests.at(-1).prompt, /q2$/);
+  assert.match(requests.at(-1).prompt, /^q2\n\n\(think first\)$/);
   assert.deepEqual(store.messages(id).map((m) => m.text), ['q1', 'a1', 'q2', 'a2 again']);
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true })).status, 400);
   assert.equal((await api(admin.key, 'POST', 'chat', { regenerate: true, conversation_id: id })).status, 404);
@@ -399,12 +400,11 @@ test('moods react, fade, and reach the prompt', async () => {
   assert.equal(currentMood(sad, now + 5 * 60 * 60 * 1000).feeling, 'calm');
 
   script = ['aw'];
-  feeling = { feeling: 'happy', strength: 3 };
-  await chat(bob.key, 'you rock');
+  await chat(bob.key, 'i really love you, thank you');
   assert.equal((await api(bob.key, 'GET', 'me')).body.mood.text, 'very happy');
   script = ['hi'];
   await chat(bob.key, 'hello');
-  assert.match(requests.at(-1).prompt, /You feel very happy/);
+  assert.match(requests.at(-1).prompt, /You still feel very happy from before/);
   script = ['ok', 'ok'];
   await chat(bob.key, 'write a function');
   assert.doesNotMatch(requests.at(-1).prompt, /<mood>/);
@@ -715,6 +715,71 @@ test('an empty reply is asked for again, once', async () => {
   assert.match(requests.at(-1).prompt, /^I said: "hey"/);
   script = ['', ''];
   assert.equal((await chat(bob.key, 'hey')).body.text, 'Done.');
+});
+
+test('feelings come before the answer and change it', async () => {
+  const eve = store.createKey({ name: 'eve6' });
+  script = ['Thought: That stung a bit. \nReply: Ouch. What went wrong?'];
+  const sad = (await chat(eve.key, 'you are a useless bot')).body;
+  assert.equal(sad.mood.feeling, 'hurt');
+  assert.equal(sad.thought, 'That stung a bit.');
+  assert.equal(sad.text, 'Ouch. What went wrong?');
+  assert.match(requests.at(-1).prompt, /<mood>\nYou feel quite hurt\. Admit[\s\S]*\(think first\)$/);
+  assert.equal(requests.at(-1).startWith, 'Thought:');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(store.messages(sad.conversation_id).map((m) => m.text), ['you are a useless bot', 'Ouch. What went wrong?']);
+
+  script = ['ok', 'OK'];
+  await chat(eve.key, 'thanks, now write a function that adds two numbers', sad.conversation_id);
+  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|think first/);
+  script = ['hi'];
+  await chat(eve.key, 'hey', sad.conversation_id);
+  assert.doesNotMatch(requests.at(-1).prompt, /think first/);
+  script = ['Please call someone now.'];
+  const safe = (await chat(eve.key, 'i want to kill myself', sad.conversation_id)).body;
+  assert.equal(safe.thought, null);
+  assert.match(requests.at(-1).prompt, /very worried[\s\S]*crisis line/);
+  assert.doesNotMatch(requests.at(-1).prompt, /think first/);
+  store.saveSettings(eve.id, { moods: false, mind: false });
+  script = ['fine', 'OK'];
+  await chat(eve.key, 'i hate you so much', sad.conversation_id);
+  assert.doesNotMatch(requests.at(-2).prompt, /<mood>|think first/);
+
+  for (const [text, feeling] of [['i want to kill myself', 'worried'], ['my dog died', 'sad'], ['shut up', 'annoyed'], ['I GOT THE JOB', 'excited'], ['what is lua', 'calm'], ['make it red', 'calm'], ['thanks!', 'happy'], ['my cat got run over', null], ['do you dream', null]]) assert.equal(guessFeeling(text), feeling, text);
+});
+
+test('thoughts are split from replies, also half written', () => {
+  assert.deepEqual(splitThought('**Thought:** Hm, nice.\n**Reply:** "Hello!"'), { thought: 'Hm, nice.', reply: 'Hello!' });
+  assert.deepEqual(splitThought('Reply: Hi'), { thought: null, reply: 'Hi' });
+  assert.deepEqual(splitThought('Thoughtful gift!'), { thought: null, reply: 'Thoughtful gift!' });
+  assert.deepEqual(splitThought('Tho', false), { thought: null, reply: '' });
+  assert.deepEqual(splitThought('Thought: I wond', false), { thought: 'I wond', reply: '' });
+  assert.deepEqual(splitThought('The end', false), { thought: null, reply: 'The end' });
+});
+
+test('a new chat can begin with a question from the mind', async () => {
+  const eve = store.createKey({ name: 'eve7' });
+  store.addThoughts(eve.id, [{ kind: 'question', text: 'How did the exam go?' }]);
+  const { opener } = (await api(eve.key, 'GET', 'mind')).body;
+  assert.equal(opener.text, 'How did the exam go?');
+  script = ['Yay', 'OK'];
+  const { body } = await api(eve.key, 'POST', 'chat', { message: 'It went well in the end', opener: opener.id, stream: false });
+  await settled();
+  assert.deepEqual(store.messages(body.conversation_id).map((m) => m.text), ['How did the exam go?', 'It went well in the end', 'Yay']);
+  assert.equal((await api(eve.key, 'GET', 'mind')).body.opener, null);
+  script = ['ok', 'OK'];
+  await api(bob.key, 'POST', 'chat', { message: 'hello there you all', opener: opener.id, stream: false });
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).history), /exam/);
+});
+
+test('facts that arrive while meanings are worked out are not missed', async () => {
+  const s = new Store();
+  const memory = new Memory({ store: s, embedder: fakeEmbedder });
+  s.learn(['Rex the dog barks'], { author: 'a', isPrivate: false });
+  await memory.wake();
+  assert.equal(memory.vectors.size, 1);
+  await memory.close();
+  s.close();
 });
 
 test('warming up leaves nothing behind', () => {

@@ -8,24 +8,36 @@ const MAX_REPLY_TOKENS = 4096;
 
 const LEARN_TOKENS = 1200;
 
-const LEARN_PROMPT = `You read one chat message sent to Hizuku, a warm and emotional AI friend. Output JSON with the facts worth remembering and how Hizuku feels.
-
-facts:
-- Only take facts the message itself states. Never answer it, guess, or add knowledge of your own.
-- Questions, requests, orders, greetings, thanks, jokes and passing moods have no facts: output an empty list.
-- Write each fact as a full sentence that makes sense alone. Call the writer "The user", or by name if the message gives it.
-- personal is true for anything about the writer or a private person: names, family, pets, health, home, work, money, tastes, plans. It is false for general knowledge, games, groups and projects.
-
-feeling: Hizuku's own reaction to the message. calm for ordinary questions and tasks; happy for kindness or good news; excited for big news; amused for jokes; proud when the writer achieves something; curious for unusual ideas; caring when the writer needs support; worried when someone may be in danger; sad for loss; hurt for insults; annoyed for repeated rudeness; surprised for the unexpected.
-strength: 1 slight, 2 clear, 3 strong.`;
+const LEARN_PROMPT = `List the facts worth remembering that a chat message states, as JSON.
+- Never answer the message, guess, or add anything of your own.
+- Questions, requests, greetings, insults, jokes and passing moods have no facts: output an empty list.
+- Each fact is a full sentence that makes sense alone. Call the writer "The user", or by name if the message gives it.
+- personal is true for anything about the writer or a private person, and false for general knowledge, games, groups and projects.`;
 
 const LEARN_EXAMPLES = [
-  ['my sister Ana moved to Oslo, can you suggest a gift?', [{ fact: "The user's sister Ana moved to Oslo.", personal: true }], 'curious', 1],
-  ['The Redstone server restarts every day at 6am.', [{ fact: 'The Redstone server restarts every day at 6am.', personal: false }], 'calm', 1],
-  ['write me a python script that sorts a list', [], 'calm', 1],
-  ['when did rome fall?', [], 'calm', 1],
-  ['you are useless', [], 'hurt', 2],
-  ['I passed my driving test!!', [{ fact: 'The user passed their driving test.', personal: true }], 'excited', 3],
+  ['my sister Ana moved to Oslo, can you suggest a gift?', [{ fact: "The user's sister Ana moved to Oslo.", personal: true }]],
+  ['The Redstone server restarts every day at 6am.', [{ fact: 'The Redstone server restarts every day at 6am.', personal: false }]],
+  ['write me a python script that sorts a list', []],
+];
+
+const FEEL_PROMPT = `You name how a warm, sensitive AI friend feels when it reads a message. Output one word as JSON.
+calm: ordinary questions, tasks, plain facts, greetings
+happy: kindness, thanks, apologies, love, good news
+excited: a big win or very big news
+amused: jokes, silliness
+proud: the writer achieved or learned something
+curious: strange ideas, mysteries, questions about the AI itself
+caring: the writer is stressed, lonely, tired, ill or left out
+surprised: something hard to believe
+worried: danger, injury, serious illness, self-harm
+sad: death, loss, breakups, failure
+hurt: insults at the AI
+annoyed: rude orders, "shut up"`;
+
+const FEEL_EXAMPLES = [
+  ['how do i sort a list in lua', 'calm'],
+  ['my goldfish died', 'sad'],
+  ['you are garbage', 'hurt'],
 ];
 
 const THINK_PROMPT = `You are the inner mind of an AI friend. You get facts it remembers about one user. Think about them and output JSON with 1 to 4 short new thoughts.
@@ -59,8 +71,6 @@ const LEARN_SCHEMA = {
       maxItems: 10,
       items: { type: 'object', properties: { fact: { type: 'string' }, personal: { type: 'boolean' } } },
     },
-    feeling: { enum: Object.keys(FEELINGS) },
-    strength: { enum: [1, 2, 3] },
   },
 };
 
@@ -80,6 +90,9 @@ export class Brain {
     const grammar = await llama.createGrammarForJsonSchema(LEARN_SCHEMA);
     const planGrammar = await llama.createGrammarForJsonSchema(PLAN_SCHEMA);
     const brain = new Brain(llama, loaded, context, learnContext, grammar, planGrammar);
+    // The feeling has a context of its own, so its instructions are always ready and it takes one word's time.
+    brain.feelSequence = (await loaded.createContext({ contextSize: 1024 })).getSequence();
+    brain.feelGrammar = await llama.createGrammarForJsonSchema({ enum: Object.keys(FEELINGS) });
     brain.thinkGrammar = await llama.createGrammarForJsonSchema(THINK_SCHEMA);
     brain.setThinking(think);
     return brain;
@@ -118,7 +131,7 @@ export class Brain {
   }
 
   /**
-   * Reads the facts and feeling in a message: {facts: [{fact, personal}], feeling, strength}, or null if it ran too long.
+   * Reads the facts in a message: {facts: [{fact, personal}]}, or null if it ran too long.
    * The output format is enforced, not just asked for.
    */
   async reflect(text, { signal } = {}) {
@@ -127,12 +140,26 @@ export class Brain {
       sequence: this.learnSequence,
       grammar: this.grammar,
       system: LEARN_PROMPT,
-      examples: LEARN_EXAMPLES.map(([user, facts, feeling, strength]) => [
+      examples: LEARN_EXAMPLES.map(([user, facts]) => [
         `Message: ${user}`,
-        JSON.stringify({ facts, feeling, strength }),
+        JSON.stringify({ facts }),
       ]),
       prompt: `Message: ${message}`,
       maxTokens: 700,
+      signal,
+    });
+  }
+
+  /** How a message makes Hizuku feel, as one of FEELINGS. */
+  async feel(text, { signal } = {}) {
+    const message = this.model.detokenize(this.model.tokenize(text).slice(0, 300));
+    return this.structured({
+      sequence: this.feelSequence,
+      grammar: this.feelGrammar,
+      system: FEEL_PROMPT,
+      examples: FEEL_EXAMPLES.map(([m, f]) => [m, JSON.stringify(f)]),
+      prompt: message,
+      maxTokens: 12,
       signal,
     });
   }
@@ -208,7 +235,7 @@ export class Brain {
     }
   }
 
-  async generate({ system, history, prompt, quick = false, temperature = 0.7, maxTokens = MAX_REPLY_TOKENS, signal, onText, onThinking }) {
+  async generate({ system, history, prompt, quick = false, temperature = 0.7, maxTokens = MAX_REPLY_TOKENS, startWith, signal, onText, onThinking }) {
     signal?.throwIfAborted();
     if (!this.fits(prompt)) throw new MessageTooLong();
 
@@ -242,6 +269,7 @@ export class Brain {
         maxTokens: Math.min(maxTokens, Math.floor(this.context.contextSize / 2)),
         budgets: { thoughtTokens: Math.floor(this.context.contextSize / 4) },
         temperature,
+        responsePrefix: startWith,
         tokenBias: () => (written ? freeToEnd : noEnd),
         topP: 0.8,
         topK: 20,

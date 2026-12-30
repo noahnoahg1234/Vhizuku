@@ -79,7 +79,7 @@ function describeError(error) {
 export function createApp({ store, bot, onFolder = () => {}, customBrain = null, linux = null, article = readArticle }) {
   const jobs = new Jobs();
 
-  function chatRequest({ message, conversation_id: conversationId, regenerate = false, revise, user = null }, key) {
+  function chatRequest({ message, conversation_id: conversationId, opener = null, regenerate = false, revise, user = null }, key) {
     if (typeof regenerate !== 'boolean') throw new ChatError(400, 'regenerate must be true or false.');
     if (revise !== undefined && typeof revise !== 'boolean') throw new ChatError(400, 'revise must be true or false.');
     if (regenerate) {
@@ -94,7 +94,8 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
     if (user !== null && (typeof user !== 'string' || !/^[\w.@-]{1,64}$/.test(user))) {
       throw new ChatError(400, 'user must be 1 to 64 letters, digits or . _ @ -');
     }
-    return { key, user, conversationId, text: message, regenerate, revise };
+    if (opener !== null && !Number.isSafeInteger(opener)) throw new ChatError(400, 'opener must be the id of a thought.');
+    return { key, user, conversationId, opener, text: message, regenerate, revise };
   }
 
   async function chat(req, res, key) {
@@ -237,7 +238,7 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
         return send(res, 200, await (q ? bot.memory.recall(q, key.id, 50) : bot.memory.recent(key.id)));
       }
       case 'GET mind':
-        return send(res, 200, { mood: showMood(store.mood(key.id)), thoughts: store.thoughts(key.id) });
+        return send(res, 200, { mood: showMood(store.mood(key.id)), thoughts: store.thoughts(key.id), opener: store.settings(key.id).mind ? bot.mind.opener(key.id) : null });
       case 'POST mind':
         return send(res, 200, { added: await bot.mind.think(key.id), thoughts: store.thoughts(key.id) });
       case 'DELETE mind/:id':
