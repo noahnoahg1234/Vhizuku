@@ -13,7 +13,6 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
-PRAGMA cache_size = -64000;
 CREATE TABLE IF NOT EXISTS keys (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -42,6 +41,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
   INSERT INTO facts_fts(facts_fts, rowid, text) VALUES ('delete', old.id, old.text);
 END;
+-- What facts mean, as 768 small numbers each. Only the newest facts have one.
+CREATE TABLE IF NOT EXISTS vectors (
+  fact_id INTEGER PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
+  vector BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
   key_id TEXT NOT NULL REFERENCES keys(id),
@@ -94,10 +98,13 @@ export function toFtsQuery(text) {
 }
 
 export class Store {
-  constructor(path = ':memory:') {
+  constructor(path = ':memory:', { cacheMb = 64 } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    this.db.exec(`PRAGMA cache_size = -${cacheMb * 1000}`);
+    // More working memory for the search index halves the time it takes to add to it.
+    this.db.exec("INSERT INTO facts_fts(facts_fts, rank) VALUES ('hashsize', 16777216)");
     // Columns added after the first release, for databases made before them.
     const columns = new Set(this.db.prepare('PRAGMA table_info(keys)').all().map((c) => c.name));
     if (!columns.has('revise')) this.db.exec('ALTER TABLE keys ADD COLUMN revise INTEGER NOT NULL DEFAULT 1');
@@ -224,12 +231,51 @@ export class Store {
     if (!match) return [];
     return this.db
       .prepare(
-        `SELECT f.id, f.text, f.private_to <> '' AS private, f.created_at
+        `SELECT f.id, f.text, f.private_to <> '' AS private, f.created_at, facts_fts.rank AS rank
          FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
          WHERE facts_fts MATCH ? AND f.private_to IN ('', ?)
          ORDER BY facts_fts.rank LIMIT ?`,
       )
       .all(match, keyId, limit);
+  }
+
+  /** Facts by id, in the order given, leaving out other people's private ones. */
+  factsById(ids, keyId) {
+    const get = this.db.prepare(
+      `SELECT id, text, private_to <> '' AS private, created_at FROM facts WHERE id = ? AND private_to IN ('', ?)`,
+    );
+    return ids.map((id) => get.get(id, keyId)).filter(Boolean);
+  }
+
+  loadVectors() {
+    return this.db
+      .prepare('SELECT fact_id, vector FROM vectors')
+      .all()
+      .map((r) => [r.fact_id, new Int8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)]);
+  }
+
+  /** Newest first, looking only at the last `window` facts. */
+  factsWithoutVectors(window, limit) {
+    return this.db
+      .prepare(
+        `SELECT id, text FROM facts WHERE id > (SELECT coalesce(max(id), 0) FROM facts) - ?
+         AND id NOT IN (SELECT fact_id FROM vectors) ORDER BY id DESC LIMIT ?`,
+      )
+      .all(window, limit);
+  }
+
+  saveVector(id, vector) {
+    return this.db
+      .prepare('INSERT OR IGNORE INTO vectors (fact_id, vector) SELECT id, ? FROM facts WHERE id = ?')
+      .run(new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength), id).changes > 0;
+  }
+
+  /** Drops vectors of facts that are no longer among the newest, and returns their ids. */
+  trimVectors(window) {
+    return this.db
+      .prepare('DELETE FROM vectors WHERE fact_id <= (SELECT coalesce(max(id), 0) FROM facts) - ? RETURNING fact_id')
+      .all(window)
+      .map((r) => r.fact_id);
   }
 
   countFacts(keyId) {

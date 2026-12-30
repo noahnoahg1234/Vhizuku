@@ -340,7 +340,7 @@ function openMemory() {
       for (const f of chosen) {
         // Sent in pieces that end at a line, so big files fit and no line is cut in half.
         for (let at = 0; at < f.size;) {
-          const bytes = new Uint8Array(await f.slice(at, at + 4e6).arrayBuffer());
+          const bytes = new Uint8Array(await f.slice(at, at + 12e6).arrayBuffer());
           const end = at + bytes.length < f.size ? bytes.lastIndexOf(10) + 1 || bytes.length : bytes.length;
           note.textContent = 'Learning ' + f.name + ': ' + Math.round(100 * at / f.size) + '%';
           const r = await learn({ text: new TextDecoder().decode(bytes.subarray(0, end)) });

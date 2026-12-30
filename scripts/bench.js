@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/db.js';
+import { Memory } from '../src/memory.js';
 
 const total = Number(process.argv[2] || 500_000);
 const batch = 50_000;
@@ -20,6 +21,16 @@ try {
     ms += performance.now() - t;
   }
   console.log(`Saved ${total} facts in ${Math.round(ms)} ms: ${(total / ms).toFixed(1)} per millisecond`);
+  const text = Array.from({ length: total }, (_, n) => `Comet ${n} passes moon ${n % 9973} every ${n % 13} years`).join('\n');
+  const memory = new Memory({ store, directory: join(dir, 'memory') });
+  await memory.learnText('x\n'.repeat(100_000), '', { author: 'bench' });
+  const bulk = await memory.learnText(text, '', { author: 'bench' });
+  console.log(`Learned a file of ${bulk.saved} things on all cores in ${Math.round(bulk.ms)} ms: ${(bulk.saved / bulk.ms).toFixed(1)} per millisecond`);
+  const r = performance.now();
+  await memory.recall(`comet ${total - 1}`, 'bench', 1);
+  console.log(`Recall from that file took ${(performance.now() - r).toFixed(1)} ms`);
+  await memory.close();
+
   const t = performance.now();
   const hits = store.recall(`planet ${total - 1}`, 'bench', 1);
   console.log(`Recall took ${(performance.now() - t).toFixed(1)} ms: ${hits[0].text}`);
