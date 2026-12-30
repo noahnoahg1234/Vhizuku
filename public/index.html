@@ -58,6 +58,7 @@
 <body>
 <form id="login" hidden>
   <h1>Hizuku</h1>
+  <div class="dim">Hyper Intelligence (HI)</div>
   <label for="key">Your Hizuku API key</label>
   <input id="key" type="password" placeholder="hzk_..." autocomplete="off" required>
   <button class="main">Sign in</button>
@@ -66,7 +67,7 @@
 
 <div id="app" hidden>
   <aside id="side">
-    <h1>Hizuku</h1>
+    <div><h1>Hizuku</h1><div class="dim">Hyper Intelligence (HI)</div></div>
     <button class="main" id="new">New chat</button>
     <button id="memory">Memory</button>
     <div id="list"></div>
@@ -247,7 +248,7 @@ async function ask(text) {
       for (const raw of events) {
         const event = JSON.parse(raw.slice(6));
         if (event.type === 'error') throw new Error(event.error);
-        if (event.type === 'status') status.textContent = { web_search: 'Searching the web...', remember: 'Saving to memory...', recall: 'Checking memory...' }[event.tool] ?? 'Working...';
+        if (event.type === 'status') status.textContent = { queue: 'Waiting for another chat to finish...', search_wikipedia: 'Looking it up on Wikipedia...', remember: 'Saving to memory...', recall: 'Checking memory...' }[event.tool] ?? 'Working...';
         if (event.type === 'text') {
           const s = $('scroll'), pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
           status.textContent = '';
