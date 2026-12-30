@@ -1,18 +1,23 @@
 import { createApp } from './app.js';
 import { Bot } from './bot.js';
 import { Brain } from './brain.js';
+import { BRAINS } from './brains.js';
 import { config } from './config.js';
 import { Store } from './db.js';
 import { Files } from './files.js';
+import { LinuxFiles } from './vm.js';
 import { mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-console.log('Waking up Hizuku. The first start downloads its brain (about 2.5 GB).');
-const brain = await Brain.load({ model: config.brain, directory: config.brainDir, contextSize: config.contextSize });
 const store = new Store(config.db);
+const picked = config.brain
+  ? { name: config.brain, model: config.brain, think: config.think, contextSize: 8192 }
+  : BRAINS[store.option('brain')] ?? BRAINS.fast;
+console.log(`Waking up Hizuku with the ${picked.name} brain. The first start with a new brain downloads it, which can take a while.`);
+const brain = await Brain.load({ ...picked, directory: config.brainDir, contextSize: config.contextSize ?? picked.contextSize });
 
 if (!store.hasAdmin()) {
-  const { key } = store.createKey({ name: 'admin', admin: true, tokenLimit: config.tokenLimit });
+  const { key } = store.createKey({ name: 'admin', admin: true });
   console.log(`\nYour Hizuku admin key (shown only once, save it):\n\n  ${key}\n`);
 }
 
@@ -32,6 +37,12 @@ const onFolder = (root) => {
   bot.files = openFolder(root);
 };
 
-createApp({ store, bot, tokenLimit: config.tokenLimit, onFolder }).listen(config.port, config.host, () => {
+createApp({
+  store,
+  bot,
+  onFolder,
+  customBrain: config.brain,
+  linux: new LinuxFiles(join(dataDir, 'vm')),
+}).listen(config.port, config.host, () => {
   console.log(`Hizuku is running at http://${config.host}:${config.port}`);
 });

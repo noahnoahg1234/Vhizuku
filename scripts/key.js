@@ -6,7 +6,7 @@ const [command, value, flag] = process.argv.slice(2);
 const store = new Store(config.db);
 
 if (command === 'create' && value) {
-  const { id, key } = store.createKey({ name: value, admin: flag === '--admin', tokenLimit: config.tokenLimit });
+  const { id, key } = store.createKey({ name: value, admin: flag === '--admin' });
   console.log(`id:  ${id}\nkey: ${key}\n(The key is shown only once.)`);
 } else if (command === 'list') {
   console.table(store.listKeys());

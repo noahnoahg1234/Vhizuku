@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { LlamaChatSession, LlamaLogLevel, getLlama, resolveModelFile } from 'node-llama-cpp';
+import { LlamaChatSession, LlamaLogLevel, getLlama, resolveChatWrapper, resolveModelFile, QwenChatWrapper } from 'node-llama-cpp';
 import { FEELINGS } from './feelings.js';
 import { PLAN_SCHEMA } from './files.js';
 
@@ -45,7 +45,7 @@ export class MessageTooLong extends Error {}
 
 /** Runs the language model inside this process. Nothing is sent to an AI company. */
 export class Brain {
-  static async load({ model, directory, contextSize }) {
+  static async load({ model, directory, contextSize, think = false }) {
     mkdirSync(directory, { recursive: true });
     const modelPath = await resolveModelFile(model, { directory: resolve(directory) });
     // Prebuilt binaries only: never compile from source on the user's machine.
@@ -56,7 +56,9 @@ export class Brain {
     const learnContext = await loaded.createContext({ contextSize: 3072 });
     const grammar = await llama.createGrammarForJsonSchema(LEARN_SCHEMA);
     const planGrammar = await llama.createGrammarForJsonSchema(PLAN_SCHEMA);
-    return new Brain(llama, loaded, context, learnContext, grammar, planGrammar);
+    const brain = new Brain(llama, loaded, context, learnContext, grammar, planGrammar);
+    brain.setThinking(think);
+    return brain;
   }
 
   constructor(llama, model, context, learnContext, grammar, planGrammar) {
@@ -65,6 +67,16 @@ export class Brain {
     this.learnSequence = learnContext.getSequence();
     this.queue = Promise.resolve();
     this.waiting = 0;
+  }
+
+  /** Models that can think out loud do so in replies when asked to, and never in the fixed-format steps. */
+  setThinking(think) {
+    const wrapper = resolveChatWrapper(this.model);
+    const canThink = wrapper instanceof QwenChatWrapper && /<think>/.test(this.model.fileInfo.metadata.tokenizer?.chat_template ?? '');
+    const quiet = canThink ? new QwenChatWrapper({ variation: wrapper.variation, thoughts: 'discourage' }) : wrapper;
+    this.quiet = quiet;
+    this.voice = think ? wrapper : quiet;
+    this.thinks = think && canThink;
   }
 
   canRevise(text) {
@@ -85,7 +97,7 @@ export class Brain {
    * Reads the facts and feeling in a message: {facts: [{fact, personal}], feeling, strength}, or null if it ran too long.
    * The output format is enforced, not just asked for.
    */
-  async reflect(text, { signal, onUsage } = {}) {
+  async reflect(text, { signal } = {}) {
     const message = this.model.detokenize(this.model.tokenize(text).slice(0, LEARN_TOKENS));
     return this.structured({
       sequence: this.learnSequence,
@@ -98,12 +110,11 @@ export class Brain {
       prompt: `Message: ${message}`,
       maxTokens: 700,
       signal,
-      onUsage,
     });
   }
 
   /** Picks the next file action, in the format of PLAN_SCHEMA, or null if it ran too long. */
-  async planFileStep(system, prompt, { signal, onUsage } = {}) {
+  async planFileStep(system, prompt, { signal } = {}) {
     return this.structured({
       sequence: this.sequence,
       grammar: this.planGrammar,
@@ -111,15 +122,13 @@ export class Brain {
       prompt,
       maxTokens: Math.floor(this.context.contextSize / 3),
       signal,
-      onUsage,
     });
   }
 
-  structured({ sequence, grammar, system, examples = [], prompt, maxTokens, signal, onUsage }) {
+  structured({ sequence, grammar, system, examples = [], prompt, maxTokens, signal }) {
     return this.enqueue(async () => {
       signal?.throwIfAborted();
-      const session = new LlamaChatSession({ contextSequence: sequence, systemPrompt: system });
-      const before = sequence.tokenMeter.getState();
+      const session = new LlamaChatSession({ contextSequence: sequence, chatWrapper: this.quiet, systemPrompt: system });
       try {
         session.setChatHistory([
           ...session.getChatHistory(),
@@ -131,8 +140,6 @@ export class Brain {
         const { responseText, stopReason } = await session.promptWithMeta(prompt, { grammar, signal, maxTokens });
         return stopReason === 'maxTokens' ? null : grammar.parse(responseText);
       } finally {
-        const used = sequence.tokenMeter.diff(before);
-        onUsage?.(used.usedInputTokens + used.usedOutputTokens);
         session.dispose({ disposeSequence: false });
       }
     });
@@ -149,30 +156,39 @@ export class Brain {
     }
   }
 
-  async generate({ system, history, prompt, functions, signal, onText, onUsage }) {
+  async generate({ system, history, prompt, quick = false, signal, onText, onThinking }) {
     signal?.throwIfAborted();
     if (!this.fits(prompt)) throw new MessageTooLong();
 
-    const session = new LlamaChatSession({ contextSequence: this.sequence, systemPrompt: system });
-    const before = this.sequence.tokenMeter.getState();
+    const session = new LlamaChatSession({
+      contextSequence: this.sequence,
+      chatWrapper: quick ? this.quiet : this.voice,
+      systemPrompt: system,
+    });
+    let thinking = false;
     try {
       session.setChatHistory([
         ...session.getChatHistory(),
         ...history.map((m) => (m.role === 'user' ? { type: 'user', text: m.text } : { type: 'model', response: [m.text] })),
       ]);
       const { responseText, stopReason } = await session.promptWithMeta(prompt, {
-        functions,
         signal,
-        onTextChunk: onText,
+        onResponseChunk: (chunk) => {
+          if (chunk.type !== 'segment') {
+            if (chunk.text) onText?.(chunk.text);
+          } else if (!thinking) {
+            thinking = true;
+            onThinking?.();
+          }
+        },
         maxTokens: Math.min(MAX_REPLY_TOKENS, Math.floor(this.context.contextSize / 2)),
+        budgets: { thoughtTokens: Math.floor(this.context.contextSize / 4) },
         temperature: 0.7,
         topP: 0.8,
         topK: 20,
       });
       return { text: responseText, cutOff: stopReason === 'maxTokens' };
     } finally {
-      const used = this.sequence.tokenMeter.diff(before);
-      onUsage?.(used.usedInputTokens + used.usedOutputTokens);
       session.dispose({ disposeSequence: false });
     }
   }

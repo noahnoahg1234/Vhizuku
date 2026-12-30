@@ -15,8 +15,8 @@ The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your 
 
 ## What it does
 
-- **Its own brain:** it runs an open model, Qwen3 4B Instruct by default, inside the app using [node-llama-cpp](https://node-llama-cpp.withcat.ai). It was not trained from scratch. A graphics card is used when there is a supported one.
-- **Knowledge:** the model's own knowledge plus Wikipedia lookups. A model this size makes mistakes, so check anything important.
+- **Its own brain:** it runs an open model inside the app using [node-llama-cpp](https://node-llama-cpp.withcat.ai). It was not trained from scratch. Admins pick one of three in Settings: Fast (Qwen3 4B, the default), Smart (Qwen3.5 9B) or Genius (Qwen3.5 35B). Smart and Genius think before they answer and need a good graphics card: without one, answers take minutes.
+- **Knowledge:** the model's own knowledge, plus Wikipedia, which is checked automatically for general questions. Sums in a message are worked out exactly. Models this size still make mistakes, so check anything important.
 - **Permanent memory:** facts are stored in SQLite (`data/hizuku.db`) and matched to every new message by keyword. Back that file up: it is the memory.
 - **Shared or private:** facts are shared with all users by default. Hizuku marks personal ones private to the person who said them, which is the model's judgement, so check the Memory page.
 - **Fast learning:** `npm run bench` measures it. Bulk teaching saved about 126 facts per millisecond for 500,000 facts on a 4-core cloud machine, and about 98 for 2 million. Facts learned in chat arrive at the speed of the conversation: after each answer Hizuku picks the facts out of your message, which takes a few seconds.
@@ -25,24 +25,54 @@ The first start downloads Hizuku's brain (about 2.5 GB, once), then prints your 
 - **Moods:** Hizuku reacts to what you say with a feeling that colors how it talks and fades over a few hours. Each person gets their own. The feelings are simulated, and it says so if sincerely asked.
 - **Files:** Hizuku can list, search and read text files in one folder (`hizuku-files` until you pick another in Settings), and create, change, move or delete them. Every change is shown first and waits for you to press Approve. Replaced and deleted files are kept in `data/trash`. Only admin keys can use files. Hidden files, secrets and anything outside the folder are off limits.
 - **Chat tools:** try again, rename, search, export and copy, plus your own instructions in Settings.
-- **API keys:** each person or app gets their own `hzk_` key with a lifetime limit of 5 billion tokens. Only a hash is stored.
+- **Desktop:** a small PC and phone in the browser with 21 apps, including a web browser, code runner, terminal, files, paint, camera, maps and games. See below.
+- **Roblox Studio:** a ready-made module that lets a game talk to Hizuku. See below.
+- **API keys:** make and turn off `hzk_` keys on the API keys page. There are no tokens to count and no usage limit. Only a hash of each key is stored.
 - **Safeguards:** general chat follows safety rules in the system prompt (`src/bot.js`); coding requests get straight answers without lectures. These rules and the model's own training are all there is, so think about who you give keys to.
 - **No secrets in memory:** text that looks like a password, API key or card number is not saved as a fact. Chat history is saved as typed and is visible only to its owner.
 
-Chats stay on your computer. The only thing sent out is the search words when Hizuku looks something up on Wikipedia.
+Chats stay on your computer. Two things go out: the words of a general question when Hizuku checks Wikipedia, and whatever you open in the Desktop's browser and maps. Questions that mention you, or that match a private memory, are not looked up.
 
-## Make it smarter
+## Desktop
 
-Set `HIZUKU_BRAIN` in a `.env` file (see `.env.example`) to a bigger GGUF chat model that supports tools. Bigger models need more memory and run slower without a good graphics card. It answers one message at a time; others wait in line.
+Open it with the Desktop button. Switch between PC and phone at the bottom right. Code blocks in chat have a Run button that opens them here.
+
+- **Code** runs Python, JavaScript, TypeScript, Lua and HTML. Programs run in a sandbox that cannot reach your key, chats, files or the internet.
+- **Linux PC** is a real x86 PC emulator ([v86](https://github.com/copy/v86)). Start Linux downloads 36 MB from Debian once and checks it. You can also boot your own `.iso` or `.img` of a 32-bit system. It does not run Android apps, 64-bit systems or modern Windows, and nothing inside it is saved.
+- **Browser** shows sites that allow being shown inside a page. Many big ones do not, so there is a button to open them in a real tab.
+
+Desktop files and notes are stored in that browser only.
+
+## Roblox Studio
+
+The API keys page has the module and a copy button; it is also in `roblox/Hizuku.lua`. Turn on Allow HTTP Requests in Game Settings, put the module in ServerScriptService, and:
+
+```lua
+local Hizuku = require(game.ServerScriptService.Hizuku)
+local ai = Hizuku.new("http://127.0.0.1:3000", "hzk_your_key")
+local ok, reply = ai:Ask(player, "Hello!")
+```
+
+- Each player gets their own chat and private memory. Players cannot see your private facts, code or files.
+- `127.0.0.1` works only in Studio on the computer running Hizuku. A published game needs a public `https://` address.
+- Keep the key on the server, never in a LocalScript. Use a normal key for games, not your admin key.
+- Pass replies through `Hizuku.Filter(text, player)` before showing them to players. Roblox requires it.
+
+## Use another model
+
+Set `HIZUKU_BRAIN` in a `.env` file (see `.env.example`) to any GGUF chat model. Hizuku answers one message at a time; others wait in line.
 
 ## API
+
+Set `user` when one key serves several people, such as players: each gets a separate private memory.
 
 Send `Authorization: Bearer hzk_...` with every request.
 
 | Request | Does |
 |---|---|
-| `POST /v1/chat` `{message, conversation_id?, revise?, stream?}` | Chat. Streams events unless `stream` is `false`. After a `reset` event, discard the text so far: a revised answer follows |
+| `POST /v1/chat` `{message, conversation_id?, user?, revise?, stream?}` | Chat. Streams events unless `stream` is `false`. After a `reset` event, discard the text so far: a revised answer follows |
 | `POST /v1/chat` `{regenerate: true, conversation_id}` | Answer the last message again |
+| `POST /v1/ask` (same fields), then `GET /v1/jobs/:id?wait=20` | Ask now, collect the answer later. For clients that cannot wait on one long request |
 | `GET /v1/conversations?q=`, `GET`, `PATCH {title}` or `DELETE /v1/conversations/:id` | Your chats |
 | `GET /v1/code?q=`, `POST /v1/code` `{project, files: [{path, text}], shared?}`, `DELETE /v1/code/:project` | Search, teach or forget code |
 | `GET`, `PUT /v1/files` `{folder}` | The folder Hizuku can use, or `null` to turn files off (admin only) |
@@ -51,7 +81,8 @@ Send `Authorization: Bearer hzk_...` with every request.
 | `GET /v1/memory?q=` | Search memory, or list the latest facts |
 | `POST /v1/memory` `{facts: [...], private?}` | Teach facts in bulk (20 MB per request) |
 | `DELETE /v1/memory/:id` | Forget a fact you taught (admins: any shared fact) |
-| `GET /v1/usage` | Tokens used and limit |
+| `GET /v1/me` | Your key's name and Hizuku's mood |
+| `GET`, `PUT /v1/brain` `{brain}` | Which brain to use after a restart (admin only) |
 | `GET`, `POST` `/v1/keys`, `DELETE /v1/keys/:id` | Manage keys (admin only) |
 
 Keys can also be managed on the server:
