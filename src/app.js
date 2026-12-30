@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { ChatError } from './bot.js';
+import { MAX_INSTRUCTIONS } from './db.js';
 
 const MAX_BODY = 20 * 1024 * 1024;
 const MAX_MESSAGE = 200_000;
@@ -37,15 +38,21 @@ function describeError(error) {
 
 export function createApp({ store, bot, tokenLimit }) {
   async function chat(req, res, key) {
-    const { message, conversation_id: conversationId, stream = true } = await readJson(req);
-    if (typeof message !== 'string' || !message.trim()) throw new ChatError(400, 'message is required.');
-    if (message.length > MAX_MESSAGE) throw new ChatError(413, 'message is too long.');
+    const { message, conversation_id: conversationId, regenerate = false, revise, stream = true } = await readJson(req);
+    if (typeof regenerate !== 'boolean') throw new ChatError(400, 'regenerate must be true or false.');
+    if (revise !== undefined && typeof revise !== 'boolean') throw new ChatError(400, 'revise must be true or false.');
+    if (regenerate) {
+      if (!conversationId) throw new ChatError(400, 'regenerate needs a conversation_id.');
+    } else if (typeof message !== 'string' || !message.trim()) {
+      throw new ChatError(400, 'message is required.');
+    }
+    if (message?.length > MAX_MESSAGE) throw new ChatError(413, 'message is too long.');
     if (conversationId != null && typeof conversationId !== 'string') {
       throw new ChatError(400, 'conversation_id must be a string.');
     }
     const abort = new AbortController();
     res.on('close', () => abort.abort());
-    const args = { key, conversationId, text: message, signal: abort.signal };
+    const args = { key, conversationId, text: message, regenerate, revise, signal: abort.signal };
 
     if (!stream) return send(res, 200, await bot.chat(args));
 
@@ -92,11 +99,30 @@ export function createApp({ store, bot, tokenLimit }) {
           tokens_used: key.tokens_used,
           token_limit: key.token_limit,
         });
+      case 'GET settings':
+        return send(res, 200, { revise: !!key.revise, instructions: key.instructions });
+      case 'PUT settings': {
+        const { revise, instructions } = await readJson(req);
+        if (typeof revise !== 'boolean') throw new ChatError(400, 'revise must be true or false.');
+        if (typeof instructions !== 'string' || instructions.length > MAX_INSTRUCTIONS) {
+          throw new ChatError(400, `instructions must be text of at most ${MAX_INSTRUCTIONS} characters.`);
+        }
+        store.saveSettings(key.id, { revise, instructions: instructions.trim() });
+        return send(res, 200, { saved: true });
+      }
       case 'GET conversations':
-        return send(res, 200, store.listConversations(key.id));
+        return send(res, 200, store.listConversations(key.id, url.searchParams.get('q') ?? ''));
       case 'GET conversations/:id':
         if (!store.conversation(id, key.id)) throw new ChatError(404, 'Conversation not found.');
         return send(res, 200, store.messages(id));
+      case 'PATCH conversations/:id': {
+        const { title } = await readJson(req);
+        if (typeof title !== 'string' || !title.trim() || title.length > 200) {
+          throw new ChatError(400, 'title must be 1 to 200 characters.');
+        }
+        if (!store.renameConversation(id, key.id, title.trim())) throw new ChatError(404, 'Conversation not found.');
+        return send(res, 200, { renamed: true });
+      }
       case 'DELETE conversations/:id':
         if (bot.busy.has(id)) throw new ChatError(409, 'Hizuku is still answering in this conversation.');
         if (!store.deleteConversation(id, key.id)) throw new ChatError(404, 'Conversation not found.');
@@ -116,6 +142,29 @@ export function createApp({ store, bot, tokenLimit }) {
           throw new ChatError(404, 'Memory not found, or not yours to delete.');
         }
         return send(res, 200, { deleted: true });
+      case 'GET code': {
+        const q = url.searchParams.get('q');
+        return send(res, 200, q ? store.searchCode(q, key.id, 20) : store.listProjects(key.id));
+      }
+      case 'POST code': {
+        const { project, files, shared = false } = await readJson(req);
+        if (typeof project !== 'string' || !project.trim() || project.length > 100) {
+          throw new ChatError(400, 'project must be 1 to 100 characters.');
+        }
+        if (!Array.isArray(files)) throw new ChatError(400, 'files must be an array of {path, text}.');
+        if (typeof shared !== 'boolean') throw new ChatError(400, 'shared must be true or false.');
+        return send(res, 200, store.learnCode(project.trim(), files, { author: key.id, isPrivate: !shared }));
+      }
+      case 'DELETE code/:id': {
+        let project;
+        try {
+          project = decodeURIComponent(id);
+        } catch {
+          throw new ChatError(400, 'Bad project name.');
+        }
+        if (!store.forgetProject(project, key)) throw new ChatError(404, 'Project not found, or not yours to delete.');
+        return send(res, 200, { deleted: true });
+      }
     }
 
     if (resource === 'keys') {
