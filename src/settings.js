@@ -13,6 +13,7 @@ const SETTINGS = {
   instructions: ['', (v) => typeof v === 'string' && v.length <= MAX_INSTRUCTIONS],
   length: ['normal', (v) => typeof v === 'string' && Object.hasOwn(LENGTHS, v)],
   creativity: [0.7, (v) => typeof v === 'number' && v >= 0 && v <= 1.5],
+  slow: [false, flag],
   revise: [true, flag],
   moods: [true, flag],
   lookups: [true, flag],
