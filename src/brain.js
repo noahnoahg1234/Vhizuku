@@ -156,7 +156,7 @@ export class Brain {
     }
   }
 
-  async generate({ system, history, prompt, quick = false, signal, onText, onThinking }) {
+  async generate({ system, history, prompt, quick = false, temperature = 0.7, signal, onText, onThinking }) {
     signal?.throwIfAborted();
     if (!this.fits(prompt)) throw new MessageTooLong();
 
@@ -183,7 +183,7 @@ export class Brain {
         },
         maxTokens: Math.min(MAX_REPLY_TOKENS, Math.floor(this.context.contextSize / 2)),
         budgets: { thoughtTokens: Math.floor(this.context.contextSize / 4) },
-        temperature: 0.7,
+        temperature,
         topP: 0.8,
         topK: 20,
       });

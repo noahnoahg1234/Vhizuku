@@ -4,10 +4,12 @@ import { stripTypeScriptTypes } from 'node:module';
 import { totalmem } from 'node:os';
 import { ChatError, publicChange } from './bot.js';
 import { BRAINS } from './brains.js';
-import { MAX_INSTRUCTIONS } from './db.js';
 import { showMood } from './feelings.js';
 import { FileError, Files } from './files.js';
 import { Jobs } from './jobs.js';
+import { splitThings } from './learn.js';
+import { badSetting } from './settings.js';
+import { readArticle } from './wikipedia.js';
 
 const MAX_BODY = 20 * 1024 * 1024;
 const MAX_MESSAGE = 200_000;
@@ -74,7 +76,7 @@ function describeError(error) {
  * onFolder applies the folder an admin picks for Hizuku to use, or null to turn file access off.
  * customBrain is the model from HIZUKU_BRAIN, which overrides the choice in Settings.
  */
-export function createApp({ store, bot, onFolder = () => {}, customBrain = null, linux = null }) {
+export function createApp({ store, bot, onFolder = () => {}, customBrain = null, linux = null, article = readArticle }) {
   const jobs = new Jobs();
 
   function chatRequest({ message, conversation_id: conversationId, regenerate = false, revise, user = null }, key) {
@@ -93,6 +95,12 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
       throw new ChatError(400, 'user must be 1 to 64 letters, digits or . _ @ -');
     }
     return { key, user, conversationId, text: message, regenerate, revise };
+  }
+
+  function learnText(text, prefix, key, isPrivate) {
+    const start = performance.now();
+    const result = store.learn(splitThings(text, prefix), { author: key.id, isPrivate });
+    return { ...result, ms: performance.now() - start };
   }
 
   async function chat(req, res, key) {
@@ -197,15 +205,13 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
           mood: showMood(JSON.parse(key.mood)),
         });
       case 'GET settings':
-        return send(res, 200, { revise: !!key.revise, instructions: key.instructions });
+        return send(res, 200, store.settings(key.id));
       case 'PUT settings': {
-        const { revise, instructions } = await readJson(req);
-        if (typeof revise !== 'boolean') throw new ChatError(400, 'revise must be true or false.');
-        if (typeof instructions !== 'string' || instructions.length > MAX_INSTRUCTIONS) {
-          throw new ChatError(400, `instructions must be text of at most ${MAX_INSTRUCTIONS} characters.`);
-        }
-        store.saveSettings(key.id, { revise, instructions: instructions.trim() });
-        return send(res, 200, { saved: true });
+        const change = await readJson(req);
+        const bad = badSetting(change);
+        if (bad) throw new ChatError(400, `${bad} is not a setting, or that value is not allowed.`);
+        store.saveSettings(key.id, change);
+        return send(res, 200, store.settings(key.id));
       }
       case 'GET conversations':
         return send(res, 200, store.listConversations(key.id, url.searchParams.get('q') ?? ''));
@@ -228,6 +234,21 @@ export function createApp({ store, bot, onFolder = () => {}, customBrain = null,
       case 'GET memory': {
         const q = url.searchParams.get('q');
         return send(res, 200, q ? store.recall(q, key.id, 50) : store.recentFacts(key.id));
+      }
+      case 'GET memory-size':
+        return send(res, 200, { things: store.countFacts(key.id) });
+      case 'POST learn': {
+        const { text, topic, private: isPrivate = false } = await readJson(req);
+        if (typeof isPrivate !== 'boolean') throw new ChatError(400, 'private must be true or false.');
+        if (typeof text === 'string') return send(res, 200, learnText(text, '', key, isPrivate));
+        if (typeof topic !== 'string' || !topic.trim()) throw new ChatError(400, 'Give text or a topic.');
+        const page = await article(topic.trim()).catch((error) => {
+          console.error('Reading an article failed:', error.message);
+          throw new ChatError(502, 'Could not reach Wikipedia. Try again in a minute.');
+        });
+        if (!page) throw new ChatError(404, 'Wikipedia has nothing on that.');
+        // The title in front keeps sentences like "It is 8,849 m high" meaningful on their own.
+        return send(res, 200, { title: page.title, url: page.url, ...learnText(page.text, `${page.title}: `, key, isPrivate) });
       }
       case 'POST memory': {
         const { facts, private: isPrivate = false } = await readJson(req);

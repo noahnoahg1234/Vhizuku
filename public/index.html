@@ -54,6 +54,8 @@
   h2 { font-size: 18px; margin: 26px 0 6px; }
   .error { color: var(--bad); }
   a { color: var(--accent); }
+  select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
+  input[type=range] { padding: 0; accent-color: var(--accent); }
   form.chat { display: flex; gap: 10px; align-items: flex-end; padding: 0 20px 20px; }
   form.chat textarea { resize: none; max-height: 200px; }
   .fact { display: flex; gap: 12px; justify-content: space-between; align-items: start; border-bottom: 1px solid var(--line); padding: 10px 0; }
@@ -72,7 +74,7 @@
 <body>
 <form id="login" hidden>
   <h1>Hizuku</h1>
-  <div class="dim">Hyper Intelligence (HI)</div>
+  <div class="dim">The first Hyper Intelligence (HI)</div>
   <label for="key">Your Hizuku API key</label>
   <input id="key" type="password" placeholder="hzk_..." autocomplete="off" required>
   <button class="main">Sign in</button>
@@ -81,7 +83,7 @@
 
 <div id="app" hidden>
   <aside id="side">
-    <div><h1>Hizuku</h1><div class="dim">Hyper Intelligence (HI)</div></div>
+    <div><h1>Hizuku</h1><div class="dim">The first Hyper Intelligence (HI)</div></div>
     <button class="main" id="new">New chat</button>
     <div class="nav"><button id="memory">Memory</button><button id="code">Code</button><button id="settings">Settings</button></div>
     <div class="nav"><button id="desktop">Desktop</button><button id="keys" hidden>API keys</button></div>
@@ -316,9 +318,48 @@ function openMemory() {
       await load();
     } catch (e) { note.textContent = e.message; }
   } });
+  const size = el('p', { className: 'dim' });
+  const count = async () => { try { size.textContent = 'Knows ' + (await get('memory-size')).things.toLocaleString() + ' things.'; } catch { /* shown next time */ } };
+  const report = async (t, from) => {
+    const read = t.saved + t.duplicates;
+    note.textContent = 'Learned ' + t.saved.toLocaleString() + ' things from ' + from + ' in ' + Math.max(1, Math.round(t.ms)).toLocaleString() + ' ms: '
+      + (read / t.ms).toFixed(1) + ' per millisecond.'
+      + (t.duplicates ? ' Already knew ' + t.duplicates.toLocaleString() + '.' : '') + (t.blocked ? ' Blocked ' + t.blocked + ' that looked like secrets.' : '');
+    await Promise.all([count(), load()]);
+  };
+  const learn = async (body) => (await api('learn', { method: 'POST', body: { ...body, private: only.checked } })).json();
+  const pick = el('input', { type: 'file', multiple: true, hidden: true, accept: '.txt,.md,.csv,.tsv,.json,.log,.html,.xml,.srt,text/*', onchange: async () => {
+    const chosen = [...pick.files];
+    pick.value = '';
+    const total = { saved: 0, duplicates: 0, blocked: 0, ms: 0 };
+    try {
+      for (const f of chosen) {
+        // Sent in pieces that end at a line, so big files fit and no line is cut in half.
+        for (let at = 0; at < f.size;) {
+          const bytes = new Uint8Array(await f.slice(at, at + 4e6).arrayBuffer());
+          const end = at + bytes.length < f.size ? bytes.lastIndexOf(10) + 1 || bytes.length : bytes.length;
+          note.textContent = 'Learning ' + f.name + ': ' + Math.round(100 * at / f.size) + '%';
+          const r = await learn({ text: new TextDecoder().decode(bytes.subarray(0, end)) });
+          for (const k in total) total[k] += r[k];
+          at += end;
+        }
+      }
+      if (chosen.length) await report(total, chosen.length === 1 ? chosen[0].name : chosen.length + ' files');
+    } catch (e) { note.textContent = e.message; }
+  } });
+  const topic = el('input', { placeholder: 'A topic, such as volcanoes', ariaLabel: 'Topic to learn' });
+  const learnTopic = async (e) => {
+    e.preventDefault();
+    if (!topic.value.trim()) return;
+    note.textContent = 'Reading Wikipedia...';
+    try { const r = await learn({ topic: topic.value }); topic.value = ''; await report(r, 'the article ' + r.title); } catch (err) { note.textContent = err.message; }
+  };
+  count();
   $('view').append(
-    el('h1', { textContent: 'Memory' }), teach,
-    el('div', { className: 'row' }, save, el('label', { className: 'check' }, only, 'Only I can recall this')),
+    el('h1', { textContent: 'Memory' }), size, teach,
+    el('div', { className: 'row', style: 'flex-wrap: wrap; align-items: center' }, save, el('button', { textContent: 'Learn files', onclick: () => pick.click() }), pick,
+      el('label', { className: 'check' }, only, 'Only I can recall this')),
+    el('form', { className: 'row', onsubmit: learnTopic }, topic, el('button', { textContent: 'Learn topic' })),
     note,
     el('form', { className: 'row', onsubmit: (e) => { e.preventDefault(); load(); } }, q, el('button', { textContent: 'Search' })),
     list);
@@ -452,20 +493,41 @@ async function openSettings() {
   try {
     const s = await get('settings');
     if (mine !== view) return;
-    const revise = el('input', { type: 'checkbox', checked: s.revise });
-    const instructions = el('textarea', { rows: 6, maxLength: 2000, value: s.instructions, id: 'instructions', placeholder: 'For example: keep answers short. I mostly write Lua.' });
     const note = el('div', { className: 'dim', role: 'status' });
+    const name = el('input', { value: s.name, maxLength: 30, id: 'aiName' });
+    const instructions = el('textarea', { rows: 5, maxLength: 2000, value: s.instructions, id: 'instructions', placeholder: 'For example: be sarcastic and funny. I mostly write Lua.' });
+    const length = el('select', { id: 'length' }, ...[['short', 'Short'], ['normal', 'Normal'], ['long', 'Long and detailed']].map(([value, textContent]) => el('option', { value, textContent })));
+    length.value = s.length;
+    const creativity = el('input', { type: 'range', min: 0, max: 1.5, step: 0.1, value: s.creativity, id: 'creativity' });
+    const toggles = Object.entries({
+      revise: 'Always revise: check and rewrite every answer (takes about twice as long)',
+      moods: 'Moods: let feelings color how it talks',
+      lookups: 'Look things up: check Wikipedia for general questions',
+      learning: 'Learn from chats: save facts from what you say',
+    }).map(([key, text]) => [key, el('input', { type: 'checkbox', checked: s[key] }), text]);
+    const put = async (change, done) => {
+      try { await api('settings', { method: 'PUT', body: change }); note.textContent = done; } catch (e) { note.textContent = e.message; }
+    };
+    const field = (id, text, input, hint) => [el('h2', {}, el('label', { htmlFor: id, textContent: text })), hint ? el('p', { className: 'dim', textContent: hint }) : '', input];
     $('view').append(
       el('h1', { textContent: 'Settings' }),
-      el('h2', { textContent: 'Always revise' }),
-      el('label', { className: 'check' }, revise, 'Check and rewrite every answer before finishing (takes about twice as long)'),
-      el('h2', {}, el('label', { htmlFor: 'instructions', textContent: 'Your instructions' })), instructions,
-      el('div', { className: 'row' }, el('button', { className: 'main', textContent: 'Save', onclick: async () => {
-        try {
-          await api('settings', { method: 'PUT', body: { revise: revise.checked, instructions: instructions.value } });
-          note.textContent = 'Saved.';
-        } catch (e) { note.textContent = e.message; }
-      } })), note);
+      el('p', { className: 'dim', textContent: 'These apply to the key you are signed in with. To set up the AI in a game, sign in with that game\'s key.' }),
+      ...field('aiName', 'Name', name),
+      ...field('instructions', 'Personality and instructions', instructions),
+      ...field('length', 'Answer length', length),
+      ...field('creativity', 'Creativity', creativity, 'Left is steady and exact. Right is wilder and makes more mistakes.'),
+      el('h2', { textContent: 'Behavior' }),
+      ...toggles.map(([, input, text]) => el('label', { className: 'check', style: 'margin-bottom: 6px' }, input, text)),
+      el('div', { className: 'row' },
+        el('button', { className: 'main', textContent: 'Save', onclick: () => put({
+          name: name.value.trim(), instructions: instructions.value.trim(), length: length.value, creativity: Number(creativity.value),
+          ...Object.fromEntries(toggles.map(([key, input]) => [key, input.checked])),
+        }, 'Saved.') }),
+        el('button', { textContent: 'Reset to defaults', onclick: async () => {
+          if (!confirm('Put every setting above back to how it started?')) return;
+          await put({ name: 'Hizuku', instructions: '', length: 'normal', creativity: 0.7, revise: true, moods: true, lookups: true, learning: true }, '');
+          openSettings();
+        } })), note);
     if (!isAdmin) return;
     const [files, brain] = await Promise.all([get('files'), get('brain')]);
     if (mine !== view) return;
@@ -483,7 +545,7 @@ async function openSettings() {
       brainNote);
     const folder = el('input', { value: files.folder ?? '', id: 'folder', placeholder: 'Full path of a folder' });
     const fileNote = el('div', { className: 'dim', role: 'status', textContent: files.folder ? '' : 'File access is off.' });
-    const put = (get) => async () => {
+    const setFolder = (get) => async () => {
       try {
         const r = await (await api('files', { method: 'PUT', body: { folder: get() } })).json();
         folder.value = r.folder ?? '';
@@ -494,8 +556,8 @@ async function openSettings() {
       el('h2', {}, el('label', { htmlFor: 'folder', textContent: 'Folder Hizuku can use' })),
       el('p', { className: 'dim', textContent: 'On the computer running Hizuku. It can read files here by itself. Every change waits for you to approve it. Only admin keys can use files.' }),
       folder,
-      el('div', { className: 'row' }, el('button', { className: 'main', textContent: 'Use this folder', onclick: put(() => folder.value.trim()) }),
-        el('button', { textContent: 'Turn off', onclick: put(() => null) })), fileNote);
+      el('div', { className: 'row' }, el('button', { className: 'main', textContent: 'Use this folder', onclick: setFolder(() => folder.value.trim()) }),
+        el('button', { textContent: 'Turn off', onclick: setFolder(() => null) })), fileNote);
   } catch (e) { if (mine === view) showError(e); }
 }
 
