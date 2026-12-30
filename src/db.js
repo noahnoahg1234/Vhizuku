@@ -5,7 +5,6 @@ import { dirname } from 'node:path';
 import { chunkCode, usablePath, usableText } from './code.js';
 import { containsSecret } from './secrets.js';
 
-export const DEFAULT_TOKEN_LIMIT = 5_000_000_000;
 export const MAX_FACT_LENGTH = 2000;
 export const MAX_INSTRUCTIONS = 2000;
 
@@ -20,8 +19,8 @@ CREATE TABLE IF NOT EXISTS keys (
   name TEXT NOT NULL,
   hash TEXT NOT NULL UNIQUE,
   admin INTEGER NOT NULL DEFAULT 0,
-  token_limit INTEGER NOT NULL,
-  tokens_used INTEGER NOT NULL DEFAULT 0,
+  token_limit INTEGER NOT NULL DEFAULT 0, -- unused, kept so older databases still open
+  tokens_used INTEGER NOT NULL DEFAULT 0, -- unused
   created_at INTEGER NOT NULL,
   revoked_at INTEGER
 );
@@ -128,13 +127,13 @@ export class Store {
 
   // --- API keys -----------------------------------------------------------
 
-  createKey({ name, admin = false, tokenLimit = DEFAULT_TOKEN_LIMIT }) {
+  createKey({ name, admin = false }) {
     const id = randomUUID();
     const secret = `hzk_${randomBytes(32).toString('base64url')}`;
     this.db
-      .prepare('INSERT INTO keys (id, name, hash, admin, token_limit, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, name, sha(secret), admin ? 1 : 0, tokenLimit, Date.now());
-    return { id, name, admin, token_limit: tokenLimit, key: secret };
+      .prepare('INSERT INTO keys (id, name, hash, admin, token_limit, created_at) VALUES (?, ?, ?, ?, 0, ?)')
+      .run(id, name, sha(secret), admin ? 1 : 0, Date.now());
+    return { id, name, admin, key: secret };
   }
 
   findKey(secret) {
@@ -147,7 +146,7 @@ export class Store {
 
   listKeys() {
     return this.db
-      .prepare('SELECT id, name, admin, token_limit, tokens_used, created_at, revoked_at FROM keys ORDER BY created_at')
+      .prepare('SELECT id, name, admin, created_at, revoked_at FROM keys ORDER BY created_at')
       .all();
   }
 
@@ -178,10 +177,6 @@ export class Store {
     this.db
       .prepare('INSERT INTO options (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value')
       .run(name, JSON.stringify(value));
-  }
-
-  addUsage(keyId, tokens) {
-    this.db.prepare('UPDATE keys SET tokens_used = tokens_used + ? WHERE id = ?').run(tokens, keyId);
   }
 
   // --- Memory -------------------------------------------------------------

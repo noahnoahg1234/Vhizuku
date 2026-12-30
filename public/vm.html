@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>PC emulator</title>
+<style>
+  body { margin: 0; background: #0b0f0d; color: #dfe8e4; font: 14px/1.5 system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
+  #bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 8px; background: #1b2220; }
+  button, label.file { font: inherit; color: inherit; background: #2a3531; border: 1px solid #3f4d48; border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  :focus-visible, .file:focus-within { outline: 2px solid #63d3ac; }
+  .file input { position: absolute; opacity: 0; width: 1px; }
+  #note { flex: 1; min-width: 200px; }
+  #wrap { flex: 1; overflow: auto; padding: 8px; }
+  #screen > div { white-space: pre; font: 14px/14px ui-monospace, monospace; }
+  #screen canvas { display: none; }
+</style>
+<div id="bar">
+  <button id="linux">Start Linux</button>
+  <label class="file">Boot a disk file<input type="file" id="disk" accept=".iso,.img,.ima,.bin"></label>
+  <button id="off" disabled>Turn off</button>
+  <span id="note" role="status">A real x86 PC in your browser. Start Linux, or boot an .iso or .img file you have, such as an old 32-bit system.</span>
+</div>
+<div id="wrap"><div id="screen"><div></div><canvas></canvas></div></div>
+<script src="/vendor/v86.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const note = (t) => { $('note').textContent = t; };
+let pc;
+
+function boot(options) {
+  pc = new V86({
+    wasm_path: '/vendor/v86.wasm', memory_size: 512 << 20, vga_memory_size: 8 << 20, screen_container: $('screen'),
+    bios: { url: '/vendor/seabios.bin' }, vga_bios: { url: '/vendor/vgabios.bin' }, autostart: true, ...options,
+  });
+  $('linux').disabled = $('disk').disabled = true;
+  $('off').disabled = false;
+  $('linux').blur();
+}
+
+$('linux').onclick = async () => {
+  $('linux').disabled = true;
+  note('Getting Linux from Debian (36 MB, first time only)...');
+  try {
+    const res = await fetch('/v1/linux', { method: 'POST', headers: { authorization: 'Bearer ' + localStorage.getItem('hizuku-key') } });
+    if (!res.ok) throw new Error((await res.json()).error);
+  } catch (e) {
+    $('linux').disabled = false;
+    return note(e.message);
+  }
+  note('Starting Linux. This takes up to a minute.');
+  boot({ bzimage: { url: '/vm/linux' }, initrd: { url: '/vm/initrd.gz' }, cmdline: 'rdinit=/bin/sh console=tty0 quiet tsc=reliable mitigations=off random.trust_cpu=on' });
+  const machine = pc;
+  const timer = setInterval(() => {
+    if (pc !== machine) return clearInterval(timer);
+    if (!/# *_?\s*$/.test($('screen').firstElementChild.innerText)) return;
+    clearInterval(timer);
+    machine.keyboard_send_text('mount -t proc proc /proc; mount -t sysfs sys /sys; cd /root 2>/dev/null; uname -sr\n');
+    note('Linux is running. Click the screen and type. Try: ls /bin, vi hello.sh, sh hello.sh. Nothing is saved after you turn it off.');
+  }, 500);
+};
+$('disk').onchange = async () => {
+  const [file] = $('disk').files;
+  if (!file) return;
+  const buffer = await file.arrayBuffer();
+  const floppy = file.size <= 2949120;
+  boot(/\.iso$/i.test(file.name) ? { cdrom: { buffer } } : floppy ? { fda: { buffer } } : { hda: { buffer } });
+  note('Booting ' + file.name + '. 32-bit systems work; 64-bit ones do not.');
+};
+$('off').onclick = () => location.reload();
+</script>
+</html>

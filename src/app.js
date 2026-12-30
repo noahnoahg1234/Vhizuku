@@ -1,13 +1,45 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { stripTypeScriptTypes } from 'node:module';
+import { totalmem } from 'node:os';
 import { ChatError, publicChange } from './bot.js';
+import { BRAINS } from './brains.js';
 import { MAX_INSTRUCTIONS } from './db.js';
 import { showMood } from './feelings.js';
 import { FileError, Files } from './files.js';
+import { Jobs } from './jobs.js';
 
 const MAX_BODY = 20 * 1024 * 1024;
 const MAX_MESSAGE = 200_000;
-const PAGE = new URL('../public/index.html', import.meta.url);
+const HTML = 'text/html; charset=utf-8';
+const JS = 'text/javascript; charset=utf-8';
+const WASM = 'application/wasm';
+const BIN = 'application/octet-stream';
+const local = (path) => new URL(`../${path}`, import.meta.url);
+const vendor = (path) => local(`node_modules/${path}`);
+
+// Pages run under tight rules. The code runner is also sandboxed, so what it runs cannot reach your key or chats.
+const PAGES = {
+  '/': ['public/index.html', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'"],
+  '/desktop': ['public/desktop.html', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src blob:; frame-src 'self' https: http:; base-uri 'none'; frame-ancestors 'none'"],
+  '/runner': ['public/runner.html', "sandbox allow-scripts allow-modals; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: ORIGIN/vendor/; worker-src blob:; child-src blob:; connect-src ORIGIN/vendor/; img-src data: blob: https:; media-src data: blob: https:; base-uri 'none'; frame-ancestors 'self'"],
+  '/vm': ['public/vm.html', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; connect-src 'self' blob:; worker-src blob:; base-uri 'none'; frame-ancestors 'self'"],
+};
+const ASSETS = {
+  '/desktop.js': [local('public/desktop.js'), JS],
+  '/roblox/Hizuku.lua': [local('roblox/Hizuku.lua'), 'text/plain; charset=utf-8'],
+  '/vendor/pyodide.mjs': [vendor('pyodide/pyodide.mjs'), JS],
+  '/vendor/pyodide.asm.mjs': [vendor('pyodide/pyodide.asm.mjs'), JS],
+  '/vendor/pyodide.asm.wasm': [vendor('pyodide/pyodide.asm.wasm'), WASM],
+  '/vendor/pyodide-lock.json': [vendor('pyodide/pyodide-lock.json'), 'application/json'],
+  '/vendor/python_stdlib.zip': [vendor('pyodide/python_stdlib.zip'), BIN],
+  '/vendor/wasmoon.js': [vendor('wasmoon/dist/index.js'), JS],
+  '/vendor/glue.wasm': [vendor('wasmoon/dist/glue.wasm'), WASM],
+  '/vendor/v86.js': [vendor('v86/build/libv86.js'), JS],
+  '/vendor/v86.wasm': [vendor('v86/build/v86.wasm'), WASM],
+  '/vendor/seabios.bin': [local('assets/bios/seabios.bin'), BIN],
+  '/vendor/vgabios.bin': [local('assets/bios/vgabios.bin'), BIN],
+};
 
 async function readJson(req) {
   const chunks = [];
@@ -38,10 +70,14 @@ function describeError(error) {
   return { status: 500, message: 'Something went wrong. Check the server log.' };
 }
 
-/** onFolder applies the folder an admin picks for Hizuku to use, or null to turn file access off. */
-export function createApp({ store, bot, tokenLimit, onFolder = () => {} }) {
-  async function chat(req, res, key) {
-    const { message, conversation_id: conversationId, regenerate = false, revise, stream = true } = await readJson(req);
+/**
+ * onFolder applies the folder an admin picks for Hizuku to use, or null to turn file access off.
+ * customBrain is the model from HIZUKU_BRAIN, which overrides the choice in Settings.
+ */
+export function createApp({ store, bot, onFolder = () => {}, customBrain = null, linux = null }) {
+  const jobs = new Jobs();
+
+  function chatRequest({ message, conversation_id: conversationId, regenerate = false, revise, user = null }, key) {
     if (typeof regenerate !== 'boolean') throw new ChatError(400, 'regenerate must be true or false.');
     if (revise !== undefined && typeof revise !== 'boolean') throw new ChatError(400, 'revise must be true or false.');
     if (regenerate) {
@@ -53,9 +89,18 @@ export function createApp({ store, bot, tokenLimit, onFolder = () => {} }) {
     if (conversationId != null && typeof conversationId !== 'string') {
       throw new ChatError(400, 'conversation_id must be a string.');
     }
+    if (user !== null && (typeof user !== 'string' || !/^[\w.@-]{1,64}$/.test(user))) {
+      throw new ChatError(400, 'user must be 1 to 64 letters, digits or . _ @ -');
+    }
+    return { key, user, conversationId, text: message, regenerate, revise };
+  }
+
+  async function chat(req, res, key) {
+    const { stream = true, ...body } = await readJson(req);
+    const request = chatRequest(body, key);
     const abort = new AbortController();
     res.on('close', () => abort.abort());
-    const args = { key, conversationId, text: message, regenerate, revise, signal: abort.signal };
+    const args = { ...request, signal: abort.signal };
 
     if (!stream) return send(res, 200, await bot.chat(args));
 
@@ -76,13 +121,33 @@ export function createApp({ store, bot, tokenLimit, onFolder = () => {} }) {
 
   async function route(req, res) {
     const url = new URL(req.url, 'http://localhost');
-    if (req.method === 'GET' && url.pathname === '/') {
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'content-security-policy':
-          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
-      });
-      return res.end(await readFile(PAGE));
+    if (req.method === 'GET') {
+      const page = PAGES[url.pathname];
+      if (page) {
+        // A sandboxed page has no origin of its own, so 'self' would not match and the address is spelled out.
+        const host = /^[\w.:[\]-]+$/.test(req.headers.host ?? '') ? req.headers.host : 'localhost';
+        const origin = `${req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${host}`;
+        res.writeHead(200, {
+          'content-type': HTML,
+          'content-security-policy': page[1].replaceAll('ORIGIN', origin),
+          'referrer-policy': 'no-referrer',
+        });
+        return res.end(await readFile(local(page[0])));
+      }
+      const linuxFile = linux && /^\/vm\/(linux|initrd\.gz)$/.exec(url.pathname)?.[1];
+      if (linuxFile && (await linux.ready())) {
+        res.writeHead(200, { 'content-type': BIN });
+        return res.end(await linux.read(linuxFile));
+      }
+      const asset = ASSETS[url.pathname];
+      if (asset) {
+        const headers = { 'content-type': asset[1], 'x-content-type-options': 'nosniff' };
+        // The sandboxed runner has no origin, so these public files must allow any.
+        if (url.pathname.startsWith('/vendor/')) headers['access-control-allow-origin'] = '*';
+        const body = await readFile(asset[0]);
+        res.writeHead(200, headers);
+        return res.end(body);
+      }
     }
 
     const secret = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
@@ -95,12 +160,40 @@ export function createApp({ store, bot, tokenLimit, onFolder = () => {} }) {
     switch (`${req.method} ${resource}${id ? '/:id' : ''}`) {
       case 'POST chat':
         return chat(req, res, key);
-      case 'GET usage':
+      case 'POST ask': {
+        const request = chatRequest(await readJson(req), key);
+        const job = jobs.start(key.id, () => bot.chat(request), describeError);
+        if (!job) throw new ChatError(503, 'Too many questions are waiting. Try again in a moment.');
+        return send(res, 202, { job });
+      }
+      case 'GET jobs/:id': {
+        const wait = Math.min(Math.max(Number(url.searchParams.get('wait')) || 0, 0), 25);
+        const result = await jobs.get(id, key.id, wait);
+        if (!result) throw new ChatError(404, 'Job not found. Answers are kept for 10 minutes.');
+        return send(res, 200, result);
+      }
+      case 'POST strip-types': {
+        const { code } = await readJson(req);
+        if (typeof code !== 'string') throw new ChatError(400, 'code must be text.');
+        try {
+          return send(res, 200, { code: stripTypeScriptTypes(code, { mode: 'transform' }) });
+        } catch (error) {
+          throw new ChatError(400, `TypeScript error: ${error.message}`);
+        }
+      }
+      case 'POST linux':
+        if (!linux) throw new ChatError(404, 'Not found.');
+        try {
+          await linux.download();
+        } catch (error) {
+          console.error('Linux download failed:', error.message);
+          throw new ChatError(502, 'Could not download Linux from Debian. Check the internet connection and try again.');
+        }
+        return send(res, 200, { ready: true });
+      case 'GET me':
         return send(res, 200, {
           name: key.name,
           admin: !!key.admin,
-          tokens_used: key.tokens_used,
-          token_limit: key.token_limit,
           mood: showMood(JSON.parse(key.mood)),
         });
       case 'GET settings':
@@ -197,14 +290,31 @@ export function createApp({ store, bot, tokenLimit, onFolder = () => {} }) {
       }
     }
 
+    if (resource === 'brain' && !id) {
+      if (!key.admin) throw new ChatError(403, 'Only admin keys can change the brain.');
+      if (req.method === 'PUT') {
+        const { brain } = await readJson(req);
+        if (!Object.hasOwn(BRAINS, brain)) throw new ChatError(400, 'Unknown brain.');
+        store.saveOption('brain', brain);
+      }
+      if (req.method === 'PUT' || req.method === 'GET') {
+        const memory = totalmem() / 2 ** 30;
+        return send(res, 200, {
+          custom: customBrain,
+          picked: store.option('brain') ?? 'fast',
+          memory: Math.round(memory),
+          brains: Object.entries(BRAINS).map(([id, b]) => ({ id, name: b.name, about: b.about, fits: memory >= b.memory })),
+        });
+      }
+    }
+
     if (resource === 'keys') {
       if (!key.admin) throw new ChatError(403, 'Only admin keys can manage keys.');
       if (req.method === 'GET' && !id) return send(res, 200, store.listKeys());
       if (req.method === 'POST' && !id) {
-        const { name, token_limit: limit = tokenLimit, admin = false } = await readJson(req);
+        const { name, admin = false } = await readJson(req);
         if (typeof name !== 'string' || !name.trim()) throw new ChatError(400, 'name is required.');
-        if (!Number.isSafeInteger(limit) || limit < 0) throw new ChatError(400, 'token_limit must be a whole number.');
-        return send(res, 201, store.createKey({ name: name.trim(), tokenLimit: limit, admin: admin === true }));
+        return send(res, 201, store.createKey({ name: name.trim(), admin: admin === true }));
       }
       if (req.method === 'DELETE' && id) {
         if (!store.revokeKey(id)) throw new ChatError(404, 'Key not found.');

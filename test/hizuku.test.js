@@ -1,15 +1,19 @@
 import { after, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { LuaFactory } from 'wasmoon';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
-import { Bot, stripNotes } from '../src/bot.js';
+import { Bot, searchWords, stripNotes, wantsLookup } from '../src/bot.js';
 import { MessageTooLong } from '../src/brain.js';
 import { chunkCode } from '../src/code.js';
 import { currentMood, react } from '../src/feelings.js';
 import { Files, mentionsFiles } from '../src/files.js';
+import { evaluate, solveSums } from '../src/math.js';
+import { LinuxFiles } from '../src/vm.js';
 import { containsSecret } from '../src/secrets.js';
 import { searchWikipedia } from '../src/wikipedia.js';
 import { Store, toFtsQuery } from '../src/db.js';
@@ -33,10 +37,11 @@ const brain = {
     const step = script.shift();
     const text = typeof step === 'function' ? await step(request) : step;
     request.onText(text);
-    request.onUsage(110);
     return { text, cutOff: false };
   },
 };
+let vmDir;
+let debian = null;
 let store, app, bot, base, admin, bob;
 async function api(key, method, path, body) {
   const res = await fetch(`${base}/v1/${path}`, {
@@ -51,7 +56,9 @@ const search = async () => [{ title: 'Moon', url: 'https://en.wikipedia.org/wiki
 before(async () => {
   store = new Store();
   bot = new Bot({ brain, store, search });
-  app = createApp({ store, bot, tokenLimit: 5_000_000_000, onFolder: (root) => { bot.files = root && new Files({ root, trash: join(root, '..', 'trash') }); } });
+  vmDir = mkdtempSync(join(tmpdir(), 'hizuku-vm-'));
+  const linux = new LinuxFiles(vmDir, async (url) => (debian ? new Response(debian(url)) : new Response('', { status: 500 })));
+  app = createApp({ store, bot, linux, onFolder: (root) => { bot.files = root && new Files({ root, trash: join(root, '..', 'trash') }); } });
   await new Promise((r) => app.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${app.address().port}`;
   admin = store.createKey({ name: 'admin', admin: true });
@@ -59,7 +66,7 @@ before(async () => {
   for (const k of [admin, bob]) store.saveSettings(k.id, { revise: false, instructions: '' });
 });
 beforeEach(() => { script = []; requests = []; learnable = []; plan = []; feeling = { feeling: 'calm', strength: 1 }; });
-after(() => { app.close(); store.close(); });
+after(() => { app.close(); store.close(); rmSync(vmDir, { recursive: true }); });
 
 test('a fact one person teaches is recalled when another mentions it', async () => {
   script = ['Got it!'];
@@ -115,18 +122,6 @@ test('failed turns are reported and not saved', async (t) => {
   assert.equal(store.listConversations(bob.id).length, count);
 });
 
-test('tools: sources are listed, and calls stop at the limit', async () => {
-  const results = [];
-  script = [async ({ functions }) => {
-    for (let i = 0; i < 8; i++) results.push(await functions.search_wikipedia.handler({ query: 'moon' }));
-    return 'done';
-  }];
-  const { body } = await chat(bob.key, 'moon?');
-  assert.deepEqual(body.sources, [{ url: 'https://en.wikipedia.org/wiki/Moon', title: 'Moon' }]);
-  assert.match(results[5], /A moon/);
-  assert.match(results[6], /limit/);
-});
-
 test('wikipedia results are ordered and trimmed', async () => {
   let asked;
   const fetch = async (url) => {
@@ -140,23 +135,15 @@ test('wikipedia results are ordered and trimmed', async () => {
   assert.deepEqual(pages.map((p) => [p.title, p.text.length]), [['A', 5], ['B', 1500]]);
 });
 
-test('keys: auth, admin-only management, revocation, token limits', async () => {
-  assert.equal((await api('hzk_wrong', 'GET', 'usage')).status, 401);
+test('keys: auth, admin-only management, revocation', async () => {
+  assert.equal((await api('hzk_wrong', 'GET', 'me')).status, 401);
   assert.equal((await api(bob.key, 'GET', 'keys')).status, 403);
   assert.equal((await api(bob.key, 'POST', 'keys', { name: 'x' })).status, 403);
 
   const made = (await api(admin.key, 'POST', 'keys', { name: 'eve' })).body;
-  assert.equal(made.token_limit, 5_000_000_000);
   assert.ok(!JSON.stringify((await api(admin.key, 'GET', 'keys')).body).includes(made.key));
   await api(admin.key, 'DELETE', `keys/${made.id}`);
-  assert.equal((await api(made.key, 'GET', 'usage')).status, 401);
-
-  const small = store.createKey({ name: 'small', tokenLimit: 50 });
-  store.saveSettings(small.id, { revise: false, instructions: '' });
-  script = ['one'];
-  await chat(small.key, 'first');
-  assert.equal((await api(small.key, 'GET', 'usage')).body.tokens_used, 110);
-  assert.equal((await chat(small.key, 'second')).status, 429);
+  assert.equal((await api(made.key, 'GET', 'me')).status, 401);
 });
 
 test('memory: bulk teach, dedupe, secrets blocked, delete rights', async () => {
@@ -182,7 +169,6 @@ test('revise is on by default and replaces the draft', async () => {
   const done = list.at(-1);
   assert.equal(done.text, 'better');
   assert.equal(done.revised, true);
-  assert.equal(done.tokens, 220);
   assert.equal(requests[1].history.at(-1).text, 'draft');
   assert.deepEqual(store.messages(done.conversation_id).map((m) => m.text), ['q', 'better']);
 
@@ -209,7 +195,7 @@ test('regenerate replaces the last answer only', async () => {
   await chat(bob.key, 'q2', id);
   script = ['a2 again'];
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true, conversation_id: id, stream: false })).status, 200);
-  assert.match(requests.at(-1).prompt, /\n\nq2$/);
+  assert.match(requests.at(-1).prompt, /q2$/);
   assert.deepEqual(store.messages(id).map((m) => m.text), ['q1', 'a1', 'q2', 'a2 again']);
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true })).status, 400);
   assert.equal((await api(admin.key, 'POST', 'chat', { regenerate: true, conversation_id: id })).status, 404);
@@ -242,15 +228,14 @@ test('code: private by default, searchable, replaceable, shareable', async () =>
   assert.equal((await api(admin.key, 'GET', 'code?q=health')).body.length, 0);
   assert.equal((await api(admin.key, 'GET', 'code')).body.length, 0);
 
-  script = [async ({ functions }) => functions.search_code.handler({ query: 'player health' })];
-  assert.match((await chat(bob.key, 'how does health work')).body.text, /my\/game\/src\/player\.lua, lines 1-3/);
-  script = [async ({ functions }) => String('search_code' in functions)];
-  assert.equal((await chat(admin.key, 'x')).body.text, 'false');
-
-  assert.doesNotMatch(requests.at(-2).prompt, /<code>/);
+  script = ['ok', 'ok'];
+  await chat(bob.key, 'how does health work');
+  assert.doesNotMatch(requests.at(-1).prompt, /<code>/);
+  await chat(admin.key, 'fix the health function');
+  assert.doesNotMatch(requests.at(-1).prompt, /<code>/);
   script = ['ok'];
   await chat(bob.key, 'fix the health function');
-  assert.match(requests.at(-1).prompt, /<code>[\s\S]*getPlayerHealth/);
+  assert.match(requests.at(-1).prompt, /<code>\nmy\/game\/src\/player\.lua, lines 1-3:[\s\S]*getPlayerHealth/);
 
   await learn([{ path: 'src/player.lua', text: 'local mana = 5' }], true);
   assert.equal((await api(bob.key, 'GET', 'code?q=health')).body.length, 0);
@@ -387,7 +372,12 @@ test('moods react, fade, and reach the prompt', async () => {
   script = ['hi'];
   await chat(bob.key, 'hello');
   assert.match(requests.at(-1).prompt, /You feel very happy/);
-  assert.equal((await api(admin.key, 'GET', 'usage')).body.mood.feeling, 'calm');
+  script = ['ok', 'ok'];
+  await chat(bob.key, 'write a function');
+  assert.doesNotMatch(requests.at(-1).prompt, /<mood>/);
+  await chat(admin.key, 'hello');
+  assert.doesNotMatch(requests.at(-1).prompt, /<mood>/);
+  assert.equal((await api(admin.key, 'GET', 'me')).body.mood.feeling, 'calm');
 });
 
 test('internal notes are removed from replies', () => {
@@ -398,6 +388,130 @@ test('internal notes are removed from replies', () => {
 test('file questions are recognized', () => {
   for (const t of ['what files do I have', 'open notes.txt', 'add milk to todo.md']) assert.ok(mentionsFiles(t), t);
   for (const t of ['hello there', 'go to example.com', 'I feel sad. thanks']) assert.ok(!mentionsFiles(t), t);
+});
+
+test('jobs: ask, wait, collect, and only with the same key', async () => {
+  let release;
+  script = [() => new Promise((r) => { release = () => r('late answer'); })];
+  const { status, body: { job } } = await api(bob.key, 'POST', 'ask', { message: 'slow one' });
+  assert.equal(status, 202);
+  assert.deepEqual((await api(bob.key, 'GET', `jobs/${job}`)).body, { status: 'working' });
+  assert.equal((await api(admin.key, 'GET', `jobs/${job}`)).status, 404);
+  const waiting = api(bob.key, 'GET', `jobs/${job}?wait=5`);
+  release();
+  const { body } = await waiting;
+  assert.equal(body.status, 'done');
+  assert.equal(body.text, 'late answer');
+
+  script = [() => { throw new MessageTooLong(); }];
+  const failed = (await api(bob.key, 'POST', 'ask', { message: 'x' })).body.job;
+  assert.equal((await api(bob.key, 'GET', `jobs/${failed}?wait=5`)).body.status, 'error');
+  assert.equal((await api(bob.key, 'POST', 'ask', { message: 'x', user: 'a/b' })).status, 400);
+});
+
+test('players behind one key have separate memories and no access to the owner', () => withFolder(async () => {
+  store.learn(['Ownerfact lives in Paris'], { author: admin.id, isPrivate: true });
+  store.learnCode('secretgame', [{ path: 'a.lua', text: 'local ownercode = 1' }], { author: admin.id });
+  const say = async (user, message) => {
+    script = ['ok'];
+    await api(admin.key, 'POST', 'chat', { message, user, stream: false });
+    return requests.at(-1);
+  };
+  learnable = [{ fact: 'Playerfact likes swords', personal: false }];
+  await say('111', 'playerfact likes swords');
+  learnable = [];
+  assert.match((await say('111', 'playerfact?')).prompt, /likes swords/);
+  assert.doesNotMatch((await say('222', 'playerfact?')).prompt, /swords/);
+  assert.doesNotMatch((await say('222', 'ownerfact?')).prompt, /Paris/);
+  plan = [{ action: 'read', path: 'todo.txt' }];
+  const { prompt } = await say('222', 'read the file todo.txt in secretgame ownercode');
+  assert.doesNotMatch(prompt, /<files>|<code>|milk/);
+}));
+
+test('sums are exact and lookups stay impersonal', async () => {
+  assert.equal(evaluate('2+3*4^2/(1-3)'), -22);
+  assert.equal(evaluate('-2^2'), -4);
+  for (const bad of ['1+', '(1', '1 2', '1/0', '']) assert.equal(evaluate(bad), null, bad);
+  assert.deepEqual(solveSums('what is 48291*7733? and 15% of 80'), ['15% of 80 = 12', '48291*7733 = 373434303']);
+  assert.deepEqual(solveSums('on 2026-12-30 at level-3'), []);
+  assert.ok(wantsLookup('what is the capital of peru?'));
+  for (const t of ['whats my dogs name?', 'who are you exactly', 'hello there friend', 'what is 3+4 now']) assert.ok(!wantsLookup(t), t);
+  assert.equal(searchWords('what is the capital of peru?'), 'capital peru');
+
+  script = ['Lima'];
+  const { body } = await chat(bob.key, 'what is the capital of peru?');
+  assert.match(requests.at(-1).prompt, /<lookup>\nMoon: A moon/);
+  assert.equal(body.sources.length, 1);
+  store.learn(['Zanzibob lives in Peru'], { author: bob.id, isPrivate: true });
+  script = ['?'];
+  await chat(bob.key, 'where does zanzibob live now?');
+  assert.doesNotMatch(requests.at(-1).prompt, /<lookup>/);
+});
+
+test('brain choice is saved and admin only', async () => {
+  assert.equal((await api(bob.key, 'GET', 'brain')).status, 403);
+  assert.equal((await api(admin.key, 'PUT', 'brain', { brain: 'toString' })).status, 400);
+  assert.equal((await api(admin.key, 'PUT', 'brain', { brain: 'smart' })).body.picked, 'smart');
+});
+
+test('pages: the runner is sandboxed and only listed files are served', async () => {
+  const get = (path) => fetch(base + path);
+  const runner = await get('/runner');
+  const policy = runner.headers.get('content-security-policy');
+  assert.match(policy, /^sandbox allow-scripts allow-modals;/);
+  assert.ok(policy.includes(`connect-src ${base}/vendor/;`));
+  for (const path of ['/', '/desktop', '/desktop.js', '/vm', '/roblox/Hizuku.lua', '/vendor/pyodide.asm.wasm', '/vendor/seabios.bin']) assert.equal((await get(path)).status, 200, path);
+  for (const path of ['/vendor/../package.json', '/vendor/x.js', '/vm/linux', '/data/hizuku.db']) assert.notEqual((await get(path)).status, 200, path);
+  assert.equal((await get('/desktop')).headers.get('access-control-allow-origin'), null);
+  assert.equal((await api(bob.key, 'POST', 'strip-types', { code: 'let a: number = 1' })).body.code.includes('number'), false);
+  assert.equal((await api(bob.key, 'POST', 'strip-types', { code: 'let let' })).status, 400);
+});
+
+test('linux download is verified', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const sums = (text) => ['linux', 'initrd.gz'].map((n) => `${createHash('sha256').update(text).digest('hex')}  ./netboot/debian-installer/i386/${n}`).join('\n');
+  debian = (url) => (url.endsWith('SHA256SUMS') ? sums('good') : 'evil');
+  assert.equal((await api(bob.key, 'POST', 'linux')).status, 502);
+  assert.equal((await fetch(`${base}/vm/linux`)).status, 401);
+  debian = (url) => (url.endsWith('SHA256SUMS') ? sums('good') : 'good');
+  assert.equal((await api(bob.key, 'POST', 'linux')).status, 200);
+  assert.equal(await (await fetch(`${base}/vm/linux`)).text(), 'good');
+});
+
+test('the Roblox module talks to the real server', async () => {
+  const lua = await new LuaFactory().createEngine();
+  try {
+    lua.global.set('source', readFileSync(new URL('../roblox/Hizuku.lua', import.meta.url), 'utf8'));
+    lua.global.set('http', async (url, method, auth, body) => {
+      const res = await fetch(url, { method, headers: { authorization: auth, 'content-type': 'application/json' }, body: body ?? undefined });
+      return JSON.stringify({ ok: res.ok, status: res.status, body: await res.text() });
+    });
+    lua.global.set('encode', (v) => JSON.stringify(v));
+    lua.global.set('decode', (v) => JSON.parse(v));
+    lua.global.set('url', `${base}/`);
+    lua.global.set('key', bob.key);
+    script = ['Hi Sam', 'Again'];
+    const result = await lua.doString(`
+      local Http = {}
+      function Http:JSONEncode(v) return encode(v) end
+      function Http:JSONDecode(v) return decode(v) end
+      function Http:RequestAsync(r)
+        local x = decode(http(r.Url, r.Method, r.Headers.Authorization, r.Body):await())
+        return { Success = x.ok, StatusCode = x.status, Body = x.body }
+      end
+      game = { GetService = function() return Http end }
+      task = { wait = function() end }
+      local Hizuku = load(source)()
+      local ai = Hizuku.new(url, key)
+      local _, one = ai:Ask({ UserId = 42 }, "hello")
+      local _, two = ai:Ask({ UserId = 42 }, "more")
+      local bad, why = Hizuku.new(url, "hzk_wrong"):Ask(nil, "hello")
+      return one .. "|" .. two .. "|" .. tostring(bad) .. "|" .. why`);
+    assert.equal(result, 'Hi Sam|Again|false|Missing or invalid Hizuku API key.');
+    assert.equal(requests.at(-1).history.length, 2);
+  } finally {
+    lua.global.close();
+  }
 });
 
 test('stored facts cannot close the memory tag', async () => {

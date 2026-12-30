@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>html, body { margin: 0; height: 100%; } iframe { border: 0; width: 100%; height: 100%; background: #fff; }</style>
+<script>
+// Runs untrusted code. This page is sandboxed: it has no access to Hizuku's storage, key or chats.
+const vendor = location.origin + '/vendor/';
+const say = (type, text) => parent.postMessage({ type, text }, '*');
+let worker;
+
+const COMMON = `
+  const out = (text) => postMessage({ type: 'out', text: String(text) });
+  const show = (v) => typeof v === 'string' ? v : v instanceof Error ? (v.stack || String(v)) : typeof v === 'object' && v !== null
+    ? (() => { try { return JSON.stringify(v, null, 2); } catch { return String(v); } })() : String(v);
+  const finish = (error) => postMessage(error === undefined ? { type: 'done' } : { type: 'error', text: show(error) });
+`;
+const RUNNERS = {
+  javascript: `onmessage = async ({ data }) => {
+    for (const k of ['log', 'info', 'warn', 'error', 'debug']) console[k] = (...a) => out(a.map(show).join(' ') + '\\n');
+    const lines = data.input.split('\\n');
+    self.prompt = () => lines.shift() ?? null;
+    self.alert = (t) => out(show(t) + '\\n');
+    try {
+      const result = await new (async () => {}).constructor(data.code)();
+      if (result !== undefined) out(show(result) + '\\n');
+      finish();
+    } catch (e) { finish(e); }
+  };`,
+  python: `onmessage = async ({ data }) => {
+    try {
+      const { loadPyodide } = await import(data.vendor + 'pyodide.mjs');
+      const py = await loadPyodide({ indexURL: data.vendor });
+      const decoder = new TextDecoder();
+      const write = (bytes) => { out(decoder.decode(bytes, { stream: true })); return bytes.length; };
+      py.setStdout({ write });
+      py.setStderr({ write });
+      const lines = data.input ? data.input.split('\\n') : [];
+      py.setStdin({ stdin: () => lines.shift() ?? null });
+      await py.runPythonAsync(data.code);
+      py.runPython('import sys; sys.stdout.flush(); sys.stderr.flush()');
+      finish();
+    } catch (e) { finish(e.message ?? e); }
+  };`,
+  lua: `onmessage = async ({ data }) => {
+    try {
+      importScripts(data.vendor + 'wasmoon.js');
+      const lua = await new wasmoon.LuaFactory(data.vendor + 'glue.wasm').createEngine();
+      const lines = data.input ? data.input.split('\\n') : [];
+      lua.global.set('__out', (t) => out(t));
+      lua.global.set('__read', () => lines.shift());
+      await lua.doString(\`
+        function print(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end __out(table.concat(t, "\\\\t") .. "\\\\n") end
+        io.write = function(...) for _, v in ipairs({...}) do __out(tostring(v)) end end
+        io.read = function() return __read() end\`);
+      await lua.doString(data.code);
+      finish();
+    } catch (e) { finish(e.message ?? e); }
+  };`,
+};
+
+function stop() {
+  worker?.terminate();
+  worker = null;
+}
+
+addEventListener('message', (event) => {
+  if (event.source !== parent) return;
+  const { lang, code, input = '' } = event.data;
+  stop();
+  document.body.replaceChildren();
+  if (lang === 'stop') return say('error', 'Stopped.');
+  if (lang === 'html') {
+    const frame = document.createElement('iframe');
+    frame.sandbox = 'allow-scripts allow-modals';
+    frame.srcdoc = code;
+    document.body.append(frame);
+    return say('done');
+  }
+  if (!Object.hasOwn(RUNNERS, lang)) return say('error', 'This language cannot run here.');
+  const url = URL.createObjectURL(new Blob([COMMON + RUNNERS[lang]], { type: 'text/javascript' }));
+  worker = new Worker(url);
+  worker.onmessage = ({ data }) => {
+    say(data.type, data.text);
+    if (data.type !== 'out') stop();
+  };
+  worker.onerror = (e) => { say('error', e.message || 'The code could not start.'); stop(); };
+  worker.postMessage({ code, input, vendor });
+});
+say('ready');
+</script>
