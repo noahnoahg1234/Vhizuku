@@ -1,13 +1,15 @@
 import { after, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.js';
-import { Bot } from '../src/bot.js';
+import { Bot, stripNotes } from '../src/bot.js';
 import { MessageTooLong } from '../src/brain.js';
 import { chunkCode } from '../src/code.js';
+import { currentMood, react } from '../src/feelings.js';
+import { Files, mentionsFiles } from '../src/files.js';
 import { containsSecret } from '../src/secrets.js';
 import { searchWikipedia } from '../src/wikipedia.js';
 import { Store, toFtsQuery } from '../src/db.js';
@@ -16,12 +18,16 @@ import { Store, toFtsQuery } from '../src/db.js';
 let script = [];
 let requests = [];
 let learnable = [];
+let feeling = {};
+let plan = [];
 const brain = {
   canRevise: () => true,
-  async extractFacts() {
+  fits: () => true,
+  async reflect() {
     if (learnable instanceof Error) throw learnable;
-    return learnable;
+    return { facts: learnable, ...feeling };
   },
+  planFileStep: async () => plan.shift() ?? { action: 'done' },
   async reply(request) {
     requests.push(request);
     const step = script.shift();
@@ -31,7 +37,7 @@ const brain = {
     return { text, cutOff: false };
   },
 };
-let store, app, base, admin, bob;
+let store, app, bot, base, admin, bob;
 async function api(key, method, path, body) {
   const res = await fetch(`${base}/v1/${path}`, {
     method, headers: { authorization: `Bearer ${key}` }, body: body && JSON.stringify(body),
@@ -44,14 +50,15 @@ const search = async () => [{ title: 'Moon', url: 'https://en.wikipedia.org/wiki
 
 before(async () => {
   store = new Store();
-  app = createApp({ store, bot: new Bot({ brain, store, search }), tokenLimit: 5_000_000_000 });
+  bot = new Bot({ brain, store, search });
+  app = createApp({ store, bot, tokenLimit: 5_000_000_000, onFolder: (root) => { bot.files = root && new Files({ root, trash: join(root, '..', 'trash') }); } });
   await new Promise((r) => app.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${app.address().port}`;
   admin = store.createKey({ name: 'admin', admin: true });
   bob = store.createKey({ name: 'bob' });
   for (const k of [admin, bob]) store.saveSettings(k.id, { revise: false, instructions: '' });
 });
-beforeEach(() => { script = []; requests = []; learnable = []; });
+beforeEach(() => { script = []; requests = []; learnable = []; plan = []; feeling = { feeling: 'calm', strength: 1 }; });
 after(() => { app.close(); store.close(); });
 
 test('a fact one person teaches is recalled when another mentions it', async () => {
@@ -202,7 +209,7 @@ test('regenerate replaces the last answer only', async () => {
   await chat(bob.key, 'q2', id);
   script = ['a2 again'];
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true, conversation_id: id, stream: false })).status, 200);
-  assert.equal(requests.at(-1).prompt, 'q2');
+  assert.match(requests.at(-1).prompt, /\n\nq2$/);
   assert.deepEqual(store.messages(id).map((m) => m.text), ['q1', 'a1', 'q2', 'a2 again']);
   assert.equal((await api(bob.key, 'POST', 'chat', { regenerate: true })).status, 400);
   assert.equal((await api(admin.key, 'POST', 'chat', { regenerate: true, conversation_id: id })).status, 404);
@@ -240,7 +247,7 @@ test('code: private by default, searchable, replaceable, shareable', async () =>
   script = [async ({ functions }) => String('search_code' in functions)];
   assert.equal((await chat(admin.key, 'x')).body.text, 'false');
 
-  assert.match(requests.at(-2).prompt, /^how does health work$/);
+  assert.doesNotMatch(requests.at(-2).prompt, /<code>/);
   script = ['ok'];
   await chat(bob.key, 'fix the health function');
   assert.match(requests.at(-1).prompt, /<code>[\s\S]*getPlayerHealth/);
@@ -279,6 +286,118 @@ test('databases from the first version are upgraded', () => {
   } finally {
     rmSync(dir, { recursive: true });
   }
+});
+
+async function withFolder(run) {
+  const dir = mkdtempSync(join(tmpdir(), 'hizuku-files-'));
+  const root = join(dir, 'root');
+  mkdirSync(join(root, 'sub'), { recursive: true });
+  writeFileSync(join(root, 'todo.txt'), 'milk\n');
+  writeFileSync(join(root, 'sub/a.txt'), 'deep text\n');
+  writeFileSync(join(root, '.env'), 'SECRET=1');
+  writeFileSync(join(dir, 'outside.txt'), 'private');
+  try {
+    assert.equal((await api(admin.key, 'PUT', 'files', { folder: root })).status, 200);
+    await run({ dir, root });
+  } finally {
+    bot.files = null;
+    rmSync(dir, { recursive: true });
+  }
+}
+
+test('files: changes wait for approval, and replaced files are kept', () => withFolder(async ({ dir, root }) => {
+  const read = () => readFileSync(join(root, 'todo.txt'), 'utf8');
+  const decide = (change, approve, key = admin) => api(key.key, 'POST', `changes/${change.id}`, { approve });
+  const ask = async (...steps) => {
+    plan = steps;
+    script = ['ok'];
+    return (await chat(admin.key, 'edit my file')).body;
+  };
+
+  const append = { action: 'append', path: 'todo.txt', content: 'eggs' };
+  const { changes: [first], conversation_id: id } = await ask(append);
+  assert.match(requests.at(-1).prompt, /<files>[\s\S]*sub\/\ntodo\.txt[\s\S]*Prepared/);
+  assert.equal(first.text, 'milk\neggs\n');
+  assert.equal(read(), 'milk\n');
+  assert.equal((await api(admin.key, 'GET', `changes?conversation_id=${id}`)).body.length, 1);
+  assert.equal((await decide(first, true, bob)).status, 403);
+  assert.equal((await decide(first, true)).status, 200);
+  assert.equal(read(), 'milk\neggs\n');
+  assert.equal(readFileSync(join(dir, 'trash', readdirSync(join(dir, 'trash'))[0]), 'utf8'), 'milk\n');
+  assert.equal((await decide(first, true)).status, 404);
+
+  const { changes: [rejected] } = await ask({ action: 'delete', path: 'todo.txt' });
+  await decide(rejected, false);
+  assert.ok(existsSync(join(root, 'todo.txt')));
+
+  const { changes: [stale] } = await ask(append);
+  writeFileSync(join(root, 'todo.txt'), 'changed by me');
+  assert.equal((await decide(stale, true)).status, 409);
+  assert.equal(read(), 'changed by me');
+
+  const { changes: [made, moved, gone] } = await ask(
+    { action: 'write', path: 'new/x.txt', content: 'x' }, { action: 'move', path: 'sub/a.txt', to: 'b.txt' }, { action: 'delete', path: 'todo.txt' });
+  for (const c of [made, moved, gone]) assert.equal((await decide(c, true)).status, 200);
+  assert.equal(readFileSync(join(root, 'new/x.txt'), 'utf8'), 'x');
+  assert.equal(readFileSync(join(root, 'b.txt'), 'utf8'), 'deep text\n');
+  assert.ok(!existsSync(join(root, 'todo.txt')));
+
+  // An existing file cannot be overwritten unseen.
+  assert.equal((await ask({ action: 'write', path: 'b.txt', content: 'oops' })).changes.length, 0);
+}));
+
+test('files: nothing outside the folder, no secrets, admins only', () => withFolder(async ({ dir, root }) => {
+  symlinkSync(join(dir, 'outside.txt'), join(root, 'link.txt'));
+  symlinkSync(dir, join(root, 'up'));
+  const { files } = bot;
+  for (const path of ['../outside.txt', join(dir, 'outside.txt'), 'link.txt', 'up/outside.txt', 'up/new.txt', '.env', 'sub/../.env', 'node_modules/x.js']) {
+    await assert.rejects(files.load(path), { name: 'Error' }, path);
+    await assert.rejects(files.proposeWrite(path, 'x', {}), undefined, path);
+  }
+  await assert.rejects(files.proposeMove('todo.txt', '../x.txt', {}));
+  assert.ok(!(await files.list('')).includes('.env'));
+  await assert.rejects(files.load('sub/todo.txt'), /There is one called todo\.txt/);
+  assert.deepEqual(await files.search('deep'), ['sub/a.txt, line 1: deep text']);
+  const blocked = new Files({ root: dir, blocked: [root], trash: dir });
+  await assert.rejects(blocked.load('root/todo.txt'), /own data/);
+
+  plan = [{ action: 'read', path: 'todo.txt' }];
+  script = ['ok'];
+  await chat(bob.key, 'read my file todo.txt');
+  assert.doesNotMatch(requests.at(-1).prompt, /<files>/);
+  assert.equal((await api(bob.key, 'GET', 'files')).status, 403);
+  assert.equal((await api(bob.key, 'PUT', 'files', { folder: dir })).status, 403);
+  assert.equal((await api(admin.key, 'PUT', 'files', { folder: '/' })).status, 400);
+  assert.equal((await api(admin.key, 'PUT', 'files', { folder: join(dir, 'nope') })).status, 400);
+  assert.equal((await api(admin.key, 'PUT', 'files', { folder: null })).body.folder, null);
+}));
+
+test('moods react, fade, and reach the prompt', async () => {
+  const now = 1e12;
+  const sad = react(null, { feeling: 'sad', strength: 3 }, now);
+  assert.equal(react(sad, { feeling: 'happy', strength: 1 }, now).feeling, 'sad');
+  assert.equal(react(sad, { feeling: 'calm', strength: 3 }, now).feeling, 'sad');
+  assert.equal(react(sad, { feeling: 'happy', strength: 3 }, now).feeling, 'happy');
+  assert.equal(currentMood(sad, now + 60 * 60 * 1000).strength, 1.5);
+  assert.equal(currentMood(sad, now + 5 * 60 * 60 * 1000).feeling, 'calm');
+
+  script = ['aw'];
+  feeling = { feeling: 'happy', strength: 3 };
+  assert.equal((await chat(bob.key, 'you rock')).body.mood.text, 'very happy');
+  script = ['hi'];
+  await chat(bob.key, 'hello');
+  assert.match(requests.at(-1).prompt, /You feel very happy/);
+  assert.equal((await api(admin.key, 'GET', 'usage')).body.mood.feeling, 'calm');
+});
+
+test('internal notes are removed from replies', () => {
+  assert.equal(stripNotes('Ok.\n\n<files>\nTop folder:\na.txt\n</files>\n\nBye'), 'Ok.\n\nBye');
+  assert.equal(stripNotes('Use `<files>` or <code>x</code>'), 'Use `<files>` or <code>x</code>');
+});
+
+test('file questions are recognized', () => {
+  for (const t of ['what files do I have', 'open notes.txt', 'add milk to todo.md']) assert.ok(mentionsFiles(t), t);
+  for (const t of ['hello there', 'go to example.com', 'I feel sad. thanks']) assert.ok(!mentionsFiles(t), t);
 });
 
 test('stored facts cannot close the memory tag', async () => {

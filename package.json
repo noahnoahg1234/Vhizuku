@@ -1,6 +1,6 @@
 {
   "name": "hizuku",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "A Hyper Intelligence chat app that runs its own open model, with permanent shared memory and its own API keys",
   "type": "module",
