@@ -28,6 +28,8 @@
   .item > button { border: 0; padding: 7px 8px; }
   .item > button:first-child { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item.on > button:first-child { background: var(--bg); font-weight: 600; }
+  .nav { display: flex; gap: 6px; }
+  .nav button { flex: 1; padding: 8px 4px; font-size: 14px; }
   .dim { color: var(--dim); font-size: 14px; }
   main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   #menu { display: none; margin: 10px 0 0 12px; align-self: flex-start; }
@@ -38,6 +40,12 @@
   .user { background: var(--panel); border-radius: 12px; padding: 10px 14px; margin-left: auto; width: fit-content; max-width: 85%; }
   pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; font: 14px/1.5 ui-monospace, monospace; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
+  .codebox { position: relative; }
+  .codebox button { position: absolute; top: 6px; right: 6px; padding: 2px 10px; font-size: 13px; background: var(--bg); }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .actions button { padding: 3px 10px; font-size: 13px; color: var(--dim); }
+  .stale { opacity: .5; }
+  h2 { font-size: 18px; margin: 26px 0 6px; }
   .error { color: var(--bad); }
   a { color: var(--accent); }
   form.chat { display: flex; gap: 10px; align-items: flex-end; padding: 0 20px 20px; }
@@ -69,7 +77,8 @@
   <aside id="side">
     <div><h1>Hizuku</h1><div class="dim">Hyper Intelligence (HI)</div></div>
     <button class="main" id="new">New chat</button>
-    <button id="memory">Memory</button>
+    <div class="nav"><button id="memory">Memory</button><button id="code">Code</button><button id="settings">Settings</button></div>
+    <input id="find" type="search" placeholder="Search chats" aria-label="Search chats">
     <div id="list"></div>
     <div class="dim" id="usage"></div>
     <button id="logout">Sign out</button>
@@ -106,12 +115,22 @@ async function api(path, { method = 'GET', body, signal } = {}) {
 }
 const get = async (path) => (await api(path)).json();
 
+function copyButton(getText) {
+  const b = el('button', { type: 'button', textContent: 'Copy', onclick: async () => {
+    try { await navigator.clipboard.writeText(getText()); b.textContent = 'Copied'; }
+    catch { b.textContent = 'Copy failed'; }
+    setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+  } });
+  return b;
+}
+
 // Everything is added as text nodes, so replies can never inject HTML.
 function render(target, text) {
   target.replaceChildren();
   text.split(/^```/m).forEach((part, i) => {
     if (i % 2) {
-      target.append(el('pre', {}, el('code', { textContent: part.replace(/^[^\n]*\n?/, '').replace(/\n$/, '') })));
+      const code = part.replace(/^[^\n]*\n?/, '').replace(/\n$/, '');
+      target.append(el('div', { className: 'codebox' }, el('pre', {}, el('code', { textContent: code })), copyButton(() => code)));
     } else if (part.trim()) {
       const p = el('p');
       part.replace(/^\s*\n|\s+$/g, '').split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/).forEach((s, j) => {
@@ -131,6 +150,32 @@ function addMessage(role, text) {
   $('view').append(box);
   return box;
 }
+// Buttons under the newest answer.
+function addActions(box, text) {
+  document.querySelector('.actions')?.remove();
+  box.append(el('div', { className: 'actions' },
+    copyButton(() => text),
+    el('button', { textContent: 'Try again', onclick: () => { if (!running) { box.remove(); ask(null); } } }),
+    el('button', { textContent: 'Rename chat', onclick: renameChat }),
+    el('button', { textContent: 'Export chat', onclick: exportChat })));
+}
+
+async function renameChat() {
+  const title = prompt('New name for this chat');
+  if (!title?.trim()) return;
+  try { await api('conversations/' + current, { method: 'PATCH', body: { title } }); await refresh(); } catch (e) { showError(e); }
+}
+
+async function exportChat() {
+  try {
+    const messages = await get('conversations/' + current);
+    const text = messages.map((m) => '## ' + (m.role === 'user' ? 'You' : 'Hizuku') + '\n\n' + m.text + '\n').join('\n');
+    const href = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
+    el('a', { href, download: 'hizuku-chat.md' }).click();
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+  } catch (e) { showError(e); }
+}
+
 const toBottom = () => { $('scroll').scrollTop = $('scroll').scrollHeight; };
 const showError = (error) => $('view').append(el('div', { className: 'msg error', textContent: error.message }));
 
@@ -142,7 +187,7 @@ function navigate() {
 }
 
 async function refresh() {
-  const [chats, usage] = await Promise.all([get('conversations'), get('usage')]);
+  const [chats, usage] = await Promise.all([get('conversations?q=' + encodeURIComponent($('find').value.trim())), get('usage')]);
   const n = (x) => new Intl.NumberFormat().format(x);
   $('usage').textContent = n(usage.tokens_used) + ' of ' + n(usage.token_limit) + ' tokens used';
   $('list').replaceChildren(...chats.map((c) => {
@@ -175,7 +220,9 @@ async function openChat(id) {
   try {
     const messages = await get('conversations/' + id);
     if (mine !== view) return;
-    messages.forEach((m) => addMessage(m.role, m.text));
+    let last;
+    messages.forEach((m) => { last = addMessage(m.role, m.text); });
+    if (last) addActions(last, messages.at(-1).text);
     toBottom();
     await refresh();
   } catch (e) { if (mine === view) showError(e); }
@@ -224,11 +271,114 @@ function openMemory() {
   load();
 }
 
+function openCode() {
+  const mine = navigate();
+  current = null;
+  $('chat').hidden = true;
+  document.querySelector('.item.on')?.classList.remove('on');
+  const name = el('input', { placeholder: 'Project name', ariaLabel: 'Project name', maxLength: 100 });
+  const shared = el('input', { type: 'checkbox' });
+  const note = el('div', { className: 'dim', role: 'status' });
+  const projects = el('div'), results = el('div');
+  const q = el('input', { type: 'search', placeholder: 'Search learned code', ariaLabel: 'Search learned code' });
+  const load = async () => {
+    try {
+      const list = await get('code');
+      if (mine !== view) return;
+      projects.replaceChildren(...list.map((p) => el('div', { className: 'fact' },
+        el('span', {}, p.project, el('span', { className: 'dim', textContent: '  ' + p.files + ' files, ' + p.lines.toLocaleString() + ' lines' + (p.shared ? ', shared' : ', only you') })),
+        p.mine ? el('button', { textContent: 'Forget', onclick: async () => {
+          if (!confirm('Forget all code in ' + p.project + '?')) return;
+          try { await api('code/' + encodeURIComponent(p.project), { method: 'DELETE' }); await load(); } catch (e) { note.textContent = e.message; }
+        } }) : '')));
+      if (!list.length) projects.append(el('p', { className: 'dim', textContent: 'No code yet. Pick a project folder and Hizuku can answer questions about it.' }));
+    } catch (e) { note.textContent = e.message; }
+  };
+  const learn = async (picked) => {
+    const usable = [...picked].filter((f) => f.size <= 1024 * 1024 && !/(^|\/)(node_modules|\.git)\//.test(f.webkitRelativePath)
+      && !/\.(png|jpe?g|gif|webp|ico|svg|mp[34]|wav|ogg|zip|gz|7z|rar|exe|dll|so|jar|class|pdf|woff2?|ttf|gguf|db|sqlite)$/i.test(f.name));
+    const folder = picked[0]?.webkitRelativePath.split('/')[0];
+    const project = name.value.trim() || folder || 'My code';
+    const total = { files: 0, lines: 0, skipped: picked.length - usable.length };
+    const sendBatch = async (files) => {
+      const r = await (await api('code', { method: 'POST', body: { project, files, shared: shared.checked } })).json();
+      for (const k in total) total[k] += r[k];
+    };
+    try {
+      note.textContent = 'Learning...';
+      let batch = [], size = 0;
+      for (const f of usable) {
+        const path = f.webkitRelativePath ? f.webkitRelativePath.slice(folder.length + 1) : f.name;
+        if (size + f.size > 3e6) { await sendBatch(batch); batch = []; size = 0; }
+        batch.push({ path, text: await f.text() });
+        size += f.size;
+      }
+      if (batch.length) await sendBatch(batch);
+      note.textContent = 'Learned ' + total.files + ' files, ' + total.lines.toLocaleString() + ' lines' + (total.skipped ? '. Skipped ' + total.skipped + ' (secrets, packages, images or too big)' : '');
+    } catch (e) { note.textContent = e.message; }
+    await load();
+  };
+  const picker = (label, props) => {
+    const input = el('input', { type: 'file', multiple: true, hidden: true, ...props, onchange: async () => {
+      const files = [...input.files];
+      input.value = '';
+      if (files.length) await learn(files);
+    } });
+    return [input, el('button', { className: 'main', textContent: label, onclick: () => input.click() })];
+  };
+  const search = async (e) => {
+    e.preventDefault();
+    if (!q.value.trim()) return results.replaceChildren();
+    try {
+      const hits = await get('code?q=' + encodeURIComponent(q.value));
+      results.replaceChildren(...hits.flatMap((h) => [
+        el('div', { className: 'dim', textContent: h.project + '/' + h.path + ', line ' + h.line }),
+        el('div', { className: 'codebox' }, el('pre', {}, el('code', { textContent: h.text })), copyButton(() => h.text))]));
+      if (!hits.length) results.append(el('p', { className: 'dim', textContent: 'Nothing found.' }));
+    } catch (err) { note.textContent = err.message; }
+  };
+  $('view').append(
+    el('h1', { textContent: 'Code' }),
+    el('div', { className: 'row' }, name),
+    el('div', { className: 'row' }, ...picker('Learn a folder', { webkitdirectory: true }), ...picker('Learn files', {})),
+    el('label', { className: 'check' }, shared, 'Share this code with everyone who uses Hizuku'),
+    note, projects,
+    el('form', { className: 'row', onsubmit: search }, q, el('button', { textContent: 'Search' })), results);
+  load();
+}
+
+async function openSettings() {
+  const mine = navigate();
+  current = null;
+  $('chat').hidden = true;
+  document.querySelector('.item.on')?.classList.remove('on');
+  try {
+    const s = await get('settings');
+    if (mine !== view) return;
+    const revise = el('input', { type: 'checkbox', checked: s.revise });
+    const instructions = el('textarea', { rows: 6, maxLength: 2000, value: s.instructions, id: 'instructions', placeholder: 'For example: keep answers short. I mostly write Lua.' });
+    const note = el('div', { className: 'dim', role: 'status' });
+    $('view').append(
+      el('h1', { textContent: 'Settings' }),
+      el('h2', { textContent: 'Always revise' }),
+      el('label', { className: 'check' }, revise, 'Check and rewrite every answer before finishing (takes about twice as long)'),
+      el('h2', {}, el('label', { htmlFor: 'instructions', textContent: 'Your instructions' })), instructions,
+      el('div', { className: 'row' }, el('button', { className: 'main', textContent: 'Save', onclick: async () => {
+        try {
+          await api('settings', { method: 'PUT', body: { revise: revise.checked, instructions: instructions.value } });
+          note.textContent = 'Saved.';
+        } catch (e) { note.textContent = e.message; }
+      } })), note);
+  } catch (e) { if (mine === view) showError(e); }
+}
+
+// Sends a message, or redoes the last answer when text is null.
 async function ask(text) {
   const mine = view;
   const abort = running = new AbortController();
   if (!current) $('view').replaceChildren();
-  addMessage('user', text);
+  document.querySelector('.actions')?.remove();
+  if (text !== null) addMessage('user', text);
   const box = addMessage('assistant', '');
   const status = el('div', { className: 'dim', role: 'status', textContent: 'Thinking...' });
   $('view').append(status);
@@ -236,7 +386,7 @@ async function ask(text) {
   toBottom();
   let reply = '';
   try {
-    const res = await api('chat', { method: 'POST', body: { message: text, conversation_id: current ?? undefined }, signal: abort.signal });
+    const res = await api('chat', { method: 'POST', body: text === null ? { regenerate: true, conversation_id: current } : { message: text, conversation_id: current ?? undefined }, signal: abort.signal });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '', finished = false;
     for (;;) {
@@ -248,7 +398,10 @@ async function ask(text) {
       for (const raw of events) {
         const event = JSON.parse(raw.slice(6));
         if (event.type === 'error') throw new Error(event.error);
-        if (event.type === 'status') status.textContent = { queue: 'Waiting for another chat to finish...', search_wikipedia: 'Looking it up on Wikipedia...', remember: 'Saving to memory...', recall: 'Checking memory...' }[event.tool] ?? 'Working...';
+        if (event.type === 'status') status.textContent = { queue: 'Waiting for another chat to finish...', search_wikipedia: 'Looking it up on Wikipedia...', remember: 'Learning from this...', recall: 'Checking memory...', search_code: 'Reading your code...', revise: 'Revising...' }[event.tool] ?? 'Working...';
+        if (event.tool === 'revise') box.classList.add('stale');
+        if (event.tool === 'remember') box.classList.remove('stale');
+        if (event.type === 'reset') { reply = ''; box.classList.remove('stale'); }
         if (event.type === 'text') {
           const s = $('scroll'), pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
           status.textContent = '';
@@ -257,16 +410,21 @@ async function ask(text) {
         }
         if (event.type === 'done') {
           finished = true;
+          box.classList.remove('stale');
+          render(box, event.text);
           if (mine === view) current = event.conversation_id;
           const links = event.sources.filter((s) => /^https?:\/\//.test(s.url));
           if (links.length) box.append(el('div', { className: 'dim' }, 'Sources: ', ...links.flatMap((s, i) =>
             [i ? ', ' : '', el('a', { href: s.url, textContent: s.title, target: '_blank', rel: 'noopener noreferrer' })])));
+          const notes = [event.revised && 'Revised', event.learned && 'Learned ' + event.learned + (event.learned === 1 ? ' fact' : ' facts')].filter(Boolean);
+          if (notes.length) box.append(el('div', { className: 'dim', textContent: notes.join(' · ') }));
+          if (mine === view) addActions(box, event.text);
         }
       }
     }
     if (!finished) throw new Error('The connection dropped before the reply finished.');
   } catch (e) {
-    if (mine === view) showError(e.name === 'AbortError' ? new Error('Stopped. This message was not saved to the chat.') : e);
+    if (mine === view) showError(e.name === 'AbortError' ? new Error(text === null ? 'Stopped. The earlier answer is still saved.' : 'Stopped. This message was not saved to the chat.') : e);
   } finally {
     status.remove();
     if (running === abort) { running = null; $('send').textContent = 'Send'; }
@@ -289,6 +447,10 @@ $('input').onkeydown = (e) => {
 $('input').oninput = (e) => { e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 2 + 'px'; };
 $('new').onclick = newChat;
 $('memory').onclick = openMemory;
+$('code').onclick = openCode;
+$('settings').onclick = openSettings;
+let findTimer;
+$('find').oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(() => refresh().catch(showError), 250); };
 $('menu').onclick = () => $('side').classList.toggle('open');
 $('scroll').onclick = () => $('side').classList.remove('open');
 $('logout').onclick = () => { localStorage.removeItem('hizuku-key'); location.reload(); };

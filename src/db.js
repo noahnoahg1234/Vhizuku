@@ -2,10 +2,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { hash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { chunkCode, usablePath, usableText } from './code.js';
 import { containsSecret } from './secrets.js';
 
 export const DEFAULT_TOKEN_LIMIT = 5_000_000_000;
 export const MAX_FACT_LENGTH = 2000;
+export const MAX_INSTRUCTIONS = 2000;
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -54,6 +56,26 @@ CREATE TABLE IF NOT EXISTS messages (
   content TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation_id, id);
+-- private_to works as it does for facts. words holds camelCase names split into plain words.
+CREATE TABLE IF NOT EXISTS code (
+  id INTEGER PRIMARY KEY,
+  project TEXT NOT NULL,
+  path TEXT NOT NULL,
+  line INTEGER NOT NULL,
+  lines INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  words TEXT NOT NULL,
+  private_to TEXT NOT NULL,
+  author TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS code_file ON code(project, path, author);
+CREATE VIRTUAL TABLE IF NOT EXISTS code_fts USING fts5(
+  path, text, words, content='code', content_rowid='id', tokenize='porter unicode61'
+);
+-- As with facts, inserts are indexed in bulk by learnCode().
+CREATE TRIGGER IF NOT EXISTS code_ad AFTER DELETE ON code BEGIN
+  INSERT INTO code_fts(code_fts, rowid, path, text, words) VALUES ('delete', old.id, old.path, old.text, old.words);
+END;
 `;
 
 const STOPWORDS = new Set(
@@ -76,6 +98,10 @@ export class Store {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    // Columns added after the first release, for databases made before them.
+    const columns = new Set(this.db.prepare('PRAGMA table_info(keys)').all().map((c) => c.name));
+    if (!columns.has('revise')) this.db.exec('ALTER TABLE keys ADD COLUMN revise INTEGER NOT NULL DEFAULT 1');
+    if (!columns.has('instructions')) this.db.exec("ALTER TABLE keys ADD COLUMN instructions TEXT NOT NULL DEFAULT ''");
     this.insertFact = this.db.prepare(
       `INSERT INTO facts (text, hash, private_to, author, created_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT DO NOTHING`,
@@ -126,6 +152,10 @@ export class Store {
   revokeKey(id) {
     return this.db.prepare('UPDATE keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(Date.now(), id)
       .changes > 0;
+  }
+
+  saveSettings(keyId, { revise, instructions }) {
+    this.db.prepare('UPDATE keys SET revise = ?, instructions = ? WHERE id = ?').run(revise ? 1 : 0, instructions, keyId);
   }
 
   addUsage(keyId, tokens) {
@@ -190,16 +220,96 @@ export class Store {
       .run(id, key.id, key.admin).changes > 0;
   }
 
+  // --- Code ---------------------------------------------------------------
+
+  /** Learns source files. A file learned again by the same author replaces its old version. */
+  learnCode(project, files, { author, isPrivate = true }) {
+    const result = { files: 0, lines: 0, skipped: 0 };
+    const privateTo = isPrivate ? author : '';
+    const remove = this.db.prepare('DELETE FROM code WHERE project = ? AND path = ? AND author = ?');
+    const insert = this.db.prepare(
+      'INSERT INTO code (project, path, line, lines, text, words, private_to, author) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    this.transaction(() => {
+      const added = [];
+      for (const file of files) {
+        const path = usablePath(file?.path);
+        if (!path || !usableText(file.text)) {
+          result.skipped++;
+          continue;
+        }
+        added.push([path, chunkCode(file.text)]);
+      }
+      // Deletes come first, so every id after `last` is new and still needs indexing.
+      const latest = new Map(added);
+      for (const path of latest.keys()) remove.run(project, path, author);
+      const { last } = this.db.prepare('SELECT coalesce(max(id), 0) AS last FROM code').get();
+      for (const [path, chunks] of latest) {
+        for (const c of chunks) {
+          insert.run(project, path, c.line, c.lines, c.text, c.words, privateTo, author);
+          result.lines += c.lines;
+        }
+        result.files++;
+      }
+      this.db
+        .prepare('INSERT INTO code_fts(rowid, path, text, words) SELECT id, path, text, words FROM code WHERE id > ?')
+        .run(last);
+    });
+    return result;
+  }
+
+  searchCode(query, keyId, limit = 5) {
+    const match = toFtsQuery(query);
+    if (!match) return [];
+    return this.db
+      .prepare(
+        `SELECT c.project, c.path, c.line, c.lines, c.text FROM code_fts JOIN code c ON c.id = code_fts.rowid
+         WHERE code_fts MATCH ? AND c.private_to IN ('', ?) ORDER BY code_fts.rank LIMIT ?`,
+      )
+      .all(match, keyId, limit);
+  }
+
+  listProjects(keyId) {
+    return this.db
+      .prepare(
+        `SELECT project, count(DISTINCT path) AS files, sum(lines) AS lines, max(private_to = '') AS shared,
+                max(author = ?) AS mine
+         FROM code WHERE private_to IN ('', ?) GROUP BY project ORDER BY project`,
+      )
+      .all(keyId, keyId);
+  }
+
+  /** Same rule as forget(): your own code, or any shared code for admins. */
+  forgetProject(project, key) {
+    return this.transaction(
+      () =>
+        this.db
+          .prepare(`DELETE FROM code WHERE project = ? AND (author = ? OR (? = 1 AND private_to = ''))`)
+          .run(project, key.id, key.admin).changes > 0,
+    );
+  }
+
   // --- Conversations ------------------------------------------------------
 
   conversation(id, keyId) {
     return this.db.prepare('SELECT * FROM conversations WHERE id = ? AND key_id = ?').get(id, keyId);
   }
 
-  listConversations(keyId) {
+  /** Newest first. With a query, only chats whose title or messages contain it. */
+  listConversations(keyId, query = '') {
     return this.db
-      .prepare('SELECT id, title, updated_at FROM conversations WHERE key_id = ? ORDER BY updated_at DESC LIMIT 200')
-      .all(keyId);
+      .prepare(
+        `SELECT id, title, updated_at FROM conversations c
+         WHERE key_id = ?1 AND (?2 = '' OR instr(lower(title), lower(?2)) OR EXISTS (
+           SELECT 1 FROM messages WHERE conversation_id = c.id AND instr(lower(content), lower(?2))))
+         ORDER BY updated_at DESC LIMIT 200`,
+      )
+      .all(keyId, query);
+  }
+
+  renameConversation(id, keyId, title) {
+    return this.db.prepare('UPDATE conversations SET title = ? WHERE id = ? AND key_id = ?').run(title, id, keyId)
+      .changes > 0;
   }
 
   /** Visible messages, oldest first, as {role, text}. */
@@ -210,8 +320,8 @@ export class Store {
       .map((m) => ({ role: m.role, text: m.content }));
   }
 
-  /** Appends a finished turn, creating the conversation on its first turn. */
-  saveTurn({ conversationId, keyId, title, messages }) {
+  /** Appends a finished turn, creating the conversation on its first turn. replaceLast swaps out the last turn. */
+  saveTurn({ conversationId, keyId, title, messages, replaceLast = false }) {
     this.transaction(() => {
       this.db
         .prepare(
@@ -219,6 +329,11 @@ export class Store {
            ON CONFLICT (id) DO UPDATE SET updated_at = excluded.updated_at`,
         )
         .run(conversationId, keyId, title, Date.now());
+      if (replaceLast) {
+        this.db
+          .prepare('DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 2)')
+          .run(conversationId);
+      }
       const insert = this.db.prepare('INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)');
       for (const m of messages) insert.run(conversationId, m.role, m.text);
     });

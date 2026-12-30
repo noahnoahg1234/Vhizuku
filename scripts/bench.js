@@ -23,6 +23,16 @@ try {
   const t = performance.now();
   const hits = store.recall(`planet ${total - 1}`, 'bench', 1);
   console.log(`Recall took ${(performance.now() - t).toFixed(1)} ms: ${hits[0].text}`);
+
+  const files = Array.from({ length: 2000 }, (_, f) => ({
+    path: `src/module${f}.js`,
+    text: Array.from({ length: 50 }, (_, i) =>
+      `export function handleItem${f}_${i}(userName) {\n  const totalCount = userName.length + ${i};\n  return totalCount * ${f};\n}\n`).join('\n'),
+  }));
+  const c = performance.now();
+  const { lines } = store.learnCode('bench', files, { author: 'bench' });
+  const codeMs = performance.now() - c;
+  console.log(`Learned ${lines} lines of code in ${Math.round(codeMs)} ms: ${(lines / codeMs).toFixed(1)} per millisecond`);
 } finally {
   store.close();
   rmSync(dir, { recursive: true });
